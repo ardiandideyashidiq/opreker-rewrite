@@ -199,7 +199,8 @@ pub fn resolve_arsc_string(data: &[u8], res_id: u32) -> Option<String> {
     let header_size = le_u16(data, 2) as usize;
     let total_size = (le_u32(data, 4) as usize).min(data.len());
     let mut off = header_size;
-    let mut global_pool: Vec<String> = Vec::new();
+    // perf: borrow the raw global string-pool chunk and decode only the 1 requested index (O(1) allocs).
+    let mut global_pool_chunk: Option<&[u8]> = None;
     let mut fallback: Option<String> = None;
 
     while off + 8 <= total_size {
@@ -211,10 +212,12 @@ pub fn resolve_arsc_string(data: &[u8], res_id: u32) -> Option<String> {
         }
         let chunk = &data[off..off + csize];
         if ctype == RES_STRING_POOL_TYPE {
-            global_pool = parse_string_pool(chunk);
+            global_pool_chunk = Some(chunk);
         } else if ctype == RES_TABLE_PACKAGE_TYPE && chunk.len() >= 12 {
             let pkg_id = le_u32(chunk, 8);
-            if pkg_id == want_pkg {
+            if pkg_id == want_pkg
+                && let Some(pool_chunk) = global_pool_chunk
+            {
                 let mut poff = chdr;
                 while poff + 8 <= chunk.len() {
                     let ptype = le_u16(chunk, poff);
@@ -236,7 +239,7 @@ pub fn resolve_arsc_string(data: &[u8], res_id: u32) -> Option<String> {
                                 let rel = le_u32(tc, idx_off);
                                 if rel != u32::MAX {
                                     let eoff = entries_start + rel as usize;
-                                    if let Some(s) = read_entry_string(tc, eoff, &global_pool) {
+                                    if let Some(s) = read_entry_string(tc, eoff, pool_chunk) {
                                         if is_default_cfg {
                                             return Some(s);
                                         }
@@ -258,7 +261,7 @@ pub fn resolve_arsc_string(data: &[u8], res_id: u32) -> Option<String> {
     fallback
 }
 
-fn read_entry_string(tc: &[u8], eoff: usize, global_pool: &[String]) -> Option<String> {
+fn read_entry_string(tc: &[u8], eoff: usize, pool_chunk: &[u8]) -> Option<String> {
     if eoff + 8 > tc.len() {
         return None;
     }
@@ -274,10 +277,36 @@ fn read_entry_string(tc: &[u8], eoff: usize, global_pool: &[String]) -> Option<S
     let data_type = tc[val_off + 3];
     let data_val = le_u32(tc, val_off + 4) as usize;
     if data_type == TYPE_STRING {
-        global_pool.get(data_val).cloned()
+        get_string_pool_entry(pool_chunk, data_val)
     } else {
         None
     }
+}
+
+fn get_string_pool_entry(chunk: &[u8], idx: usize) -> Option<String> {
+    if chunk.len() < 28 || le_u16(chunk, 0) != RES_STRING_POOL_TYPE {
+        return None;
+    }
+    let string_count = le_u32(chunk, 8) as usize;
+    if idx >= string_count {
+        return None;
+    }
+    let flags = le_u32(chunk, 16);
+    let strings_start = le_u32(chunk, 20) as usize;
+    let is_utf8 = flags & FLAG_UTF8 != 0;
+    let off_pos = 28 + idx * 4;
+    if off_pos + 4 > chunk.len() {
+        return None;
+    }
+    let s_off = strings_start.saturating_add(le_u32(chunk, off_pos) as usize);
+    if s_off >= chunk.len() {
+        return None;
+    }
+    Some(if is_utf8 {
+        read_utf8_pool_string(&chunk[s_off..])
+    } else {
+        read_utf16_pool_string(&chunk[s_off..])
+    })
 }
 
 fn parse_string_pool(chunk: &[u8]) -> Vec<String> {

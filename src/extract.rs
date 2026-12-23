@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use indicatif::{MultiProgress, ProgressBar};
+use rayon::prelude::*;
 use tracing::{debug, info};
 
 use crate::lp::{LpExtent, LpPartition};
@@ -112,39 +113,22 @@ pub fn extract_partitions(
             .collect();
     }
 
-    let chunk_size = tasks.len().div_ceil(worker_count);
     let indexed: Vec<(&(&LpPartition, PathBuf), &ProgressBar)> = tasks.iter().zip(bars.iter()).collect();
-    let mut reports = Vec::with_capacity(tasks.len());
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(worker_count)
+        .build()
+        .map_err(|err| Error::InvalidFormat(format!("failed to build rayon pool: {err}")))?;
 
-    std::thread::scope(|scope| -> Result<()> {
-        let mut handles = Vec::with_capacity(worker_count);
-        for slice in indexed.chunks(chunk_size) {
-            handles.push(scope.spawn(move || -> Result<Vec<ExtractReport>> {
+    // Preserve deterministic partition ordering automatically via rayon's indexed collect.
+    let reports: Vec<ExtractReport> = pool.install(|| {
+        indexed
+            .par_iter()
+            .map(|&((part, dst_path), pb)| {
                 let src = File::open(super_path)?;
-                let mut local = Vec::with_capacity(slice.len());
-                for &((part, dst_path), pb) in slice {
-                    local.push(extract_one(&src, map, part, dst_path, pb)?);
-                }
-                Ok(local)
-            }));
-        }
-
-        for handle in handles {
-            let chunk_reports = handle
-                .join()
-                .map_err(|_| Error::InvalidFormat("extractor worker thread panicked".into()))??;
-            reports.extend(chunk_reports);
-        }
-        Ok(())
+                extract_one(&src, map, part, dst_path, pb)
+            })
+            .collect::<Result<Vec<_>>>()
     })?;
-
-    // Preserve deterministic partition ordering matching input slice.
-    reports.sort_by_key(|r| {
-        tasks
-            .iter()
-            .position(|(p, _)| p.name == r.name)
-            .unwrap_or(usize::MAX)
-    });
 
     Ok(reports)
 }

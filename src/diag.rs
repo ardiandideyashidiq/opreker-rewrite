@@ -227,43 +227,91 @@ pub fn grep_ascii_strings(path: &Path, pattern: &str, max_hits: usize) -> Result
     ));
     let mut file = File::open(path)?;
     let needle = pattern.to_ascii_lowercase();
+    let needle_bytes = needle.as_bytes();
     let mut buf = vec![0u8; 256 * 1024];
-    let mut cur = Vec::<u8>::new();
+    // Carry buffer only holds a printable run split across a chunk boundary.
+    let mut carry = Vec::<u8>::new();
     let mut hits = BTreeSet::new();
+
+    // perf: match directly on raw ASCII byte slices with zero per-token String/lowercase allocation.
+    let mut check_run = |run: &[u8]| -> bool {
+        if run.len() >= 4
+            && !needle_bytes.is_empty()
+            && run.len() >= needle_bytes.len()
+            && contains_ignore_ascii_case(run, needle_bytes)
+        {
+            hits.insert(String::from_utf8_lossy(run).into_owned());
+            return hits.len() >= max_hits;
+        }
+        false
+    };
 
     loop {
         let n = file.read(&mut buf)?;
         if n == 0 {
             break;
         }
-        for &b in &buf[..n] {
-            if (0x20..=0x7E).contains(&b) {
-                cur.push(b);
-            } else {
-                if cur.len() >= 4 {
-                    let s = String::from_utf8_lossy(&cur);
-                    if s.to_ascii_lowercase().contains(&needle) {
-                        hits.insert(s.into_owned());
-                        if hits.len() >= max_hits {
-                            pb.finish_and_clear();
-                            return Ok(hits.into_iter().collect());
-                        }
-                    }
-                }
-                cur.clear();
+        let chunk = &buf[..n];
+        let mut i = 0usize;
+        if !carry.is_empty() {
+            while i < chunk.len() && (0x20..=0x7E).contains(&chunk[i]) {
+                i += 1;
             }
+            carry.extend_from_slice(&chunk[..i]);
+            if i < chunk.len() {
+                if check_run(&carry) {
+                    pb.finish_and_clear();
+                    return Ok(hits.into_iter().collect());
+                }
+                carry.clear();
+                i += 1;
+            } else {
+                continue;
+            }
+        }
+        while i < chunk.len() {
+            while i < chunk.len() && !(0x20..=0x7E).contains(&chunk[i]) {
+                i += 1;
+            }
+            let start = i;
+            while i < chunk.len() && (0x20..=0x7E).contains(&chunk[i]) {
+                i += 1;
+            }
+            if i == chunk.len() {
+                carry.extend_from_slice(&chunk[start..i]);
+                break;
+            }
+            if i - start >= 4 && check_run(&chunk[start..i]) {
+                pb.finish_and_clear();
+                return Ok(hits.into_iter().collect());
+            }
+            i += 1;
         }
     }
 
-    if cur.len() >= 4 {
-        let s = String::from_utf8_lossy(&cur);
-        if s.to_ascii_lowercase().contains(&needle) {
-            hits.insert(s.into_owned());
-        }
+    if !carry.is_empty() {
+        let _ = check_run(&carry);
     }
 
     pb.finish_and_clear();
     Ok(hits.into_iter().collect())
+}
+
+#[inline]
+fn contains_ignore_ascii_case(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    let first = needle_lower[0];
+    let nlen = needle_lower.len();
+    let limit = haystack.len() - nlen;
+    let mut i = 0usize;
+    while i <= limit {
+        if haystack[i].to_ascii_lowercase() == first
+            && haystack[i..i + nlen].eq_ignore_ascii_case(needle_lower)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Result of patching `(typeattributeset mlstrustedobject (...))` in a SELinux CIL file.

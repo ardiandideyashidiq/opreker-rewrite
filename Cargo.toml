@@ -7,6 +7,7 @@ edition = "2024"
 adb_client = { version = "4.0.1", default-features = false }
 indicatif = "0.18.6"
 lz4_flex = "0.14.2"
+rayon = "1.12.0"
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 zip = { version = "9.10.1", default-features = false, features = ["deflate"] }

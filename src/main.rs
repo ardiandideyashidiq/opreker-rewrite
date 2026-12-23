@@ -203,29 +203,22 @@ fn cmd_unpack_dir(cfg: &UnpackArgs) -> Result<()> {
     let base_out = cfg.out_dir.as_deref().unwrap_or(&cfg.target);
     let jobs = cfg.jobs.unwrap_or_else(auto_jobs).min(images.len()).max(1);
 
-    let reports = std::thread::scope(|scope| -> Result<Vec<_>> {
-        let chunk_size = images.len().div_ceil(jobs);
-        let mut handles = Vec::new();
-        for slice in images.chunks(chunk_size) {
-            handles.push(scope.spawn(move || -> Result<Vec<_>> {
-                let mut local = Vec::with_capacity(slice.len());
-                for img in slice {
-                    let stem = img.file_stem().and_then(|s| s.to_str()).unwrap_or("out");
-                    let rootfs_dir = base_out.join("extracted").join(stem);
-                    let meta_path = base_out.join("config").join(stem).join("meta.json");
-                    local.push(unpack_erofs(img, &rootfs_dir, &meta_path)?);
-                }
-                Ok(local)
-            }));
-        }
-        let mut all = Vec::with_capacity(images.len());
-        for handle in handles {
-            let part = handle
-                .join()
-                .map_err(|_| Error::InvalidFormat("unpack worker thread panicked".into()))??;
-            all.extend(part);
-        }
-        Ok(all)
+    use rayon::prelude::*;
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(jobs)
+        .build()
+        .map_err(|err| Error::InvalidFormat(format!("failed to build rayon pool: {err}")))?;
+
+    let reports = pool.install(|| {
+        images
+            .par_iter()
+            .map(|img| {
+                let stem = img.file_stem().and_then(|s| s.to_str()).unwrap_or("out");
+                let rootfs_dir = base_out.join("extracted").join(stem);
+                let meta_path = base_out.join("config").join(stem).join("meta.json");
+                unpack_erofs(img, &rootfs_dir, &meta_path)
+            })
+            .collect::<Result<Vec<_>>>()
     })?;
 
     for r in &reports {

@@ -403,58 +403,53 @@ pub fn scan_extracted_targets(dir: &Path) -> Result<(PathBuf, Vec<AppTarget>)> {
         candidates.len()
     ));
 
-    let chunk_size = candidates.len().div_ceil(jobs).max(1);
+    // perf: rayon work-stealing avoids tail-latency stragglers from huge APKs
+    // (e.g. Camera, Camon40Wallpaper, Velvet, GmsCore).
+    use rayon::prelude::*;
     let cache_ref = &cache;
-    let results: Vec<(String, u64, String, String, AppTarget)> = std::thread::scope(|scope| {
-        let mut handles = Vec::new();
-        for slice in candidates.chunks(chunk_size) {
-            handles.push(scope.spawn(move || {
-                let mut local = Vec::with_capacity(slice.len());
-                for c in slice {
-                    let (file_count, total_bytes) = if c.is_dir {
-                        dir_stats_fs(&c.abs_target)
-                    } else {
-                        (1usize, fs::metadata(&c.abs_target).map(|m| m.len()).unwrap_or(0))
-                    };
-                    let apk_size = fs::metadata(&c.first_apk).map(|m| m.len()).unwrap_or(0);
-                    let cache_key = format!("{}:{}", c.partition, c.rel_path);
-                    let (pkg, label) = if let Some((sz, p, l)) = cache_ref.get(&cache_key)
-                        && *sz == apk_size
-                    {
-                        (p.clone(), l.clone())
-                    } else if has_aapt2 {
-                        extract_apk_badging(&c.first_apk)
-                    } else {
-                        (String::new(), String::new())
-                    };
-                    let (parent_path, entry_name) = split_parent(&c.rel_path);
-                    let target = AppTarget {
-                        partition: c.partition.clone(),
-                        package_name: pkg.clone(),
-                        app_label: label.clone(),
-                        path: c.rel_path.clone(),
-                        parent_path,
-                        entry_name,
-                        is_dir: c.is_dir,
-                        apk_count: c.apk_count,
-                        file_count,
-                        inode_count: file_count,
-                        logical_bytes: total_bytes,
-                        disk_bytes: total_bytes,
-                        freed_extents: Vec::new(),
-                    };
-                    local.push((cache_key, apk_size, pkg, label, target));
-                }
-                local
-            }));
-        }
-        let mut all = Vec::with_capacity(candidates.len());
-        for h in handles {
-            if let Ok(part) = h.join() {
-                all.extend(part);
-            }
-        }
-        all
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(jobs)
+        .build()
+        .map_err(|err| Error::InvalidFormat(format!("failed to build rayon pool: {err}")))?;
+    let results: Vec<(String, u64, String, String, AppTarget)> = pool.install(|| {
+        candidates
+            .par_iter()
+            .map(|c| {
+                let (file_count, total_bytes) = if c.is_dir {
+                    dir_stats_fs(&c.abs_target)
+                } else {
+                    (1usize, fs::metadata(&c.abs_target).map(|m| m.len()).unwrap_or(0))
+                };
+                let apk_size = fs::metadata(&c.first_apk).map(|m| m.len()).unwrap_or(0);
+                let cache_key = format!("{}:{}", c.partition, c.rel_path);
+                let (pkg, label) = if let Some((sz, p, l)) = cache_ref.get(&cache_key)
+                    && *sz == apk_size
+                {
+                    (p.clone(), l.clone())
+                } else if has_aapt2 {
+                    extract_apk_badging(&c.first_apk)
+                } else {
+                    (String::new(), String::new())
+                };
+                let (parent_path, entry_name) = split_parent(&c.rel_path);
+                let target = AppTarget {
+                    partition: c.partition.clone(),
+                    package_name: pkg.clone(),
+                    app_label: label.clone(),
+                    path: c.rel_path.clone(),
+                    parent_path,
+                    entry_name,
+                    is_dir: c.is_dir,
+                    apk_count: c.apk_count,
+                    file_count,
+                    inode_count: file_count,
+                    logical_bytes: total_bytes,
+                    disk_bytes: total_bytes,
+                    freed_extents: Vec::new(),
+                };
+                (cache_key, apk_size, pkg, label, target)
+            })
+            .collect()
     });
 
     let mut targets = Vec::with_capacity(results.len());
