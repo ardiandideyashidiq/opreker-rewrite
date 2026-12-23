@@ -5,12 +5,18 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
-use opreker::adb::{bind_mount_file, device_status, reset_props, restart_framework, unmount_file};
+use opreker::adb::{
+    apply_sepolicy, bind_mount_file, device_status, dump_ui, fetch_avc_denials, fetch_logcat,
+    inspect_tombstones, launcher_status, reset_launcher_state, reset_props, restart_framework,
+    unmount_file,
+};
 use opreker::debloat::{
     DebloatConfig, apply_surgical_debloat, apply_surgical_restore, scan_app_targets,
     select_targets_interactive,
 };
-use opreker::diag::{archive_fix, grep_ascii_strings, run_brightness_test, run_fp_test};
+use opreker::diag::{
+    archive_fix, grep_ascii_strings, patch_cil_mlstrustedobject, run_brightness_test, run_fp_test,
+};
 use opreker::erofs::{dump_erofs_path, is_empty_or_zero_image, is_erofs_image, unpack_erofs};
 use opreker::erofs_writer::repack_erofs_pure;
 use opreker::extract::{extract_partitions, is_partition_all_holes};
@@ -134,6 +140,7 @@ fn run() -> Result<()> {
         "adb" => cmd_adb(&args[1..]),
         "scan" => cmd_scan(&args[1..]),
         "patch-apk" => cmd_patch_apk(&args[1..]),
+        "patch-cil" => cmd_patch_cil(&args[1..]),
         "test-brightness" => cmd_test_brightness(&args[1..]),
         "test-fp" => cmd_test_fp(),
         "archive-fix" => cmd_archive_fix(&args[1..]),
@@ -1472,7 +1479,7 @@ fn parse_merge_args(args: &[String]) -> Result<MergeArgs> {
 fn cmd_adb(args: &[String]) -> Result<()> {
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(Error::InvalidFormat(
-            "missing adb subcommand (status|mount|unmount|restart|resetprop)".into(),
+            "missing adb subcommand (status|mount|unmount|restart|resetprop|avc|logcat|tombstone|ui|launcher|sepolicy)".into(),
         ));
     };
     match sub {
@@ -1515,10 +1522,277 @@ fn cmd_adb(args: &[String]) -> Result<()> {
             println!("Applied {} prop(s) via resetprop", pairs.len());
             Ok(())
         }
+        "avc" => {
+            let mut filter: Option<String> = None;
+            let mut tail = 0usize;
+            let mut raw = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--filter" | "-f" => {
+                        i += 1;
+                        filter = Some(
+                            args.get(i)
+                                .ok_or_else(|| Error::InvalidFormat("missing value for --filter".into()))?
+                                .clone(),
+                        );
+                    }
+                    "--tail" | "-n" => {
+                        i += 1;
+                        let v = args
+                            .get(i)
+                            .ok_or_else(|| Error::InvalidFormat("missing value for --tail".into()))?;
+                        tail = v
+                            .parse()
+                            .map_err(|_| Error::InvalidFormat(format!("invalid --tail '{v}'")))?;
+                    }
+                    "--raw" => raw = true,
+                    other => return Err(Error::InvalidFormat(format!("unknown flag '{other}'"))),
+                }
+                i += 1;
+            }
+            let entries = fetch_avc_denials(filter.as_deref(), tail)?;
+            if entries.is_empty() {
+                println!("No matching avc: denied entries in dmesg.");
+                return Ok(());
+            }
+            for e in &entries {
+                if raw {
+                    println!("[x{}] {}", e.count, e.raw);
+                } else {
+                    let app = if e.app.is_empty() { &e.comm } else { &e.app };
+                    println!(
+                        "[x{:>3}] {{{}}} {} -> {} ({}) name={} app={}",
+                        e.count, e.perms, e.scontext, e.tcontext, e.tclass, e.name, app
+                    );
+                }
+            }
+            Ok(())
+        }
+        "logcat" => {
+            let mut pkg: Option<String> = None;
+            let mut grep: Option<String> = None;
+            let mut tail = 80usize;
+            let mut clear = false;
+            let mut raw = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--pkg" | "-p" => {
+                        i += 1;
+                        pkg = Some(
+                            args.get(i)
+                                .ok_or_else(|| Error::InvalidFormat("missing value for --pkg".into()))?
+                                .clone(),
+                        );
+                    }
+                    "--grep" | "-g" => {
+                        i += 1;
+                        grep = Some(
+                            args.get(i)
+                                .ok_or_else(|| Error::InvalidFormat("missing value for --grep".into()))?
+                                .clone(),
+                        );
+                    }
+                    "--tail" | "-n" => {
+                        i += 1;
+                        let v = args
+                            .get(i)
+                            .ok_or_else(|| Error::InvalidFormat("missing value for --tail".into()))?;
+                        tail = v
+                            .parse()
+                            .map_err(|_| Error::InvalidFormat(format!("invalid --tail '{v}'")))?;
+                    }
+                    "--clear" | "-c" => clear = true,
+                    "--raw" => raw = true,
+                    other => return Err(Error::InvalidFormat(format!("unknown flag '{other}'"))),
+                }
+                i += 1;
+            }
+            let lines = fetch_logcat(pkg.as_deref(), grep.as_deref(), tail, clear, raw)?;
+            if clear && pkg.is_none() && grep.is_none() {
+                println!("Cleared logcat buffer.");
+                return Ok(());
+            }
+            for line in &lines {
+                println!("{line}");
+            }
+            Ok(())
+        }
+        "tombstone" => {
+            let mut list_only = false;
+            let mut grep: Option<String> = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--list" => list_only = true,
+                    "--grep" | "-g" => {
+                        i += 1;
+                        grep = Some(
+                            args.get(i)
+                                .ok_or_else(|| Error::InvalidFormat("missing value for --grep".into()))?
+                                .clone(),
+                        );
+                    }
+                    other => return Err(Error::InvalidFormat(format!("unknown flag '{other}'"))),
+                }
+                i += 1;
+            }
+            for line in inspect_tombstones(list_only, grep.as_deref())? {
+                println!("{line}");
+            }
+            Ok(())
+        }
+        "ui" => {
+            let mut grep: Option<String> = None;
+            let mut save: Option<PathBuf> = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--grep" | "-g" => {
+                        i += 1;
+                        grep = Some(
+                            args.get(i)
+                                .ok_or_else(|| Error::InvalidFormat("missing value for --grep".into()))?
+                                .clone(),
+                        );
+                    }
+                    "--save" | "-o" => {
+                        i += 1;
+                        save = Some(PathBuf::from(
+                            args.get(i)
+                                .ok_or_else(|| Error::InvalidFormat("missing value for --save".into()))?,
+                        ));
+                    }
+                    other => return Err(Error::InvalidFormat(format!("unknown flag '{other}'"))),
+                }
+                i += 1;
+            }
+            let nodes = dump_ui(grep.as_deref(), save.as_deref())?;
+            for n in &nodes {
+                println!(
+                    "{} text={:?} desc={:?} id={}",
+                    n.bounds, n.text, n.content_desc, n.resource_id
+                );
+            }
+            Ok(())
+        }
+        "launcher" => {
+            let reset = args[1..].iter().any(|a| a == "--reset-state");
+            let no_backup = args[1..].iter().any(|a| a == "--no-backup");
+            if reset {
+                reset_launcher_state(!no_backup)?;
+                println!("Reset HiLauncher launcher.db and mmkv.default (backup={})", !no_backup);
+            }
+            let st = launcher_status()?;
+            println!("home_role:          {}", st.home_role);
+            println!("resolved_home:      {}", st.resolved_home);
+            println!("widgets.size:       {}", st.widget_count);
+            if !st.ordered_screen_ids.is_empty() {
+                println!("ordered_screen_ids: {}", st.ordered_screen_ids);
+            }
+            println!("launcher.db:\n{}", st.db_listing);
+            println!("mmkv.default:\n{}", st.mmkv_listing);
+            Ok(())
+        }
+        "sepolicy" => {
+            let mut rules = Vec::new();
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--file" | "-f" => {
+                        i += 1;
+                        let p = args
+                            .get(i)
+                            .ok_or_else(|| Error::InvalidFormat("missing value for --file".into()))?;
+                        let text = fs::read_to_string(p)?;
+                        for line in text.lines() {
+                            rules.push(line.to_string());
+                        }
+                    }
+                    other => rules.push(other.to_string()),
+                }
+                i += 1;
+            }
+            let n = apply_sepolicy(&rules)?;
+            println!("Applied {n} live sepolicy rule(s) via ksud");
+            Ok(())
+        }
         other => Err(Error::InvalidFormat(format!(
-            "unknown adb subcommand '{other}' (expected status|mount|unmount|restart|resetprop)"
+            "unknown adb subcommand '{other}' (expected status|mount|unmount|restart|resetprop|avc|logcat|tombstone|ui|launcher|sepolicy)"
         ))),
     }
+}
+
+fn cmd_patch_cil(args: &[String]) -> Result<()> {
+    let mut in_cil: Option<PathBuf> = None;
+    let mut out_cil: Option<PathBuf> = None;
+    let mut backup_dir: Option<PathBuf> = None;
+    let mut mls_types = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-o" | "--out" => {
+                i += 1;
+                out_cil = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| Error::InvalidFormat("missing value for --out".into()))?,
+                ));
+            }
+            "--backup-dir" => {
+                i += 1;
+                backup_dir = Some(PathBuf::from(
+                    args.get(i)
+                        .ok_or_else(|| Error::InvalidFormat("missing value for --backup-dir".into()))?,
+                ));
+            }
+            "--mlstrustedobject" => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| {
+                    Error::InvalidFormat("missing value for --mlstrustedobject".into())
+                })?;
+                for ty in v.split(',') {
+                    if !ty.trim().is_empty() {
+                        mls_types.push(ty.trim().to_string());
+                    }
+                }
+            }
+            flag if flag.starts_with('-') => {
+                return Err(Error::InvalidFormat(format!("unknown flag: {flag}")));
+            }
+            positional => {
+                if in_cil.is_some() {
+                    return Err(Error::InvalidFormat(format!(
+                        "unexpected extra argument: {positional}"
+                    )));
+                }
+                in_cil = Some(PathBuf::from(positional));
+            }
+        }
+        i += 1;
+    }
+
+    let in_cil = in_cil.ok_or_else(|| {
+        Error::InvalidFormat(
+            "usage: opreker patch-cil <file.cil> --mlstrustedobject <type>... [-o <out.cil>] [--backup-dir <dir>]".into(),
+        )
+    })?;
+    let out_cil = out_cil.unwrap_or_else(|| in_cil.clone());
+    let report = patch_cil_mlstrustedobject(&in_cil, &out_cil, &mls_types, backup_dir.as_deref())?;
+    if report.added_types.is_empty() {
+        println!("No changes needed (all requested types already in mlstrustedobject).");
+    } else {
+        println!(
+            "Patched {} (added to mlstrustedobject: {})",
+            report.out_path.display(),
+            report.added_types.join(", ")
+        );
+    }
+    if let Some(bak) = report.backup_path {
+        println!("  Backup: {}", bak.display());
+    }
+    Ok(())
 }
 
 fn cmd_scan(args: &[String]) -> Result<()> {
@@ -1843,9 +2117,10 @@ fn print_usage() {
            opreker prop [options] <partition.img>\n\
            opreker merge <target_dir|target.img> <src_dir|src.img> [options]\n\
            opreker --dump <partition.img> <path>... [-o <dir>]\n\
-           opreker adb <status|mount|unmount|restart|resetprop> [args]\n\
+           opreker adb <status|mount|unmount|restart|resetprop|avc|logcat|tombstone|ui|launcher|sepolicy> [args]\n\
            opreker scan <workspace_dir>\n\
            opreker patch-apk <in.apk> --remove-res <name>... [-o <out.apk>] [--backup-dir <dir>]\n\
+           opreker patch-cil <file.cil> --mlstrustedobject <type>... [-o <out.cil>] [--backup-dir <dir>]\n\
            opreker test-brightness [--steps 5,10,25,...] [--settle-ms 450]\n\
            opreker test-fp\n\
            opreker archive-fix <workspace> <name> --stock <file>... --edited <file>...\n\

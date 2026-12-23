@@ -106,13 +106,23 @@ workspace/x670/
   ```bash
   opreker scan <workspace_dir>
   ```
-- **ADB orchestration** (pushes, sets `0644 root:root u:object_r:system_file:s0`, bind-mounts, clears stale RRO cache on `/overlay/`):
+- **ADB orchestration** (pushes, sets `0644 root:root u:object_r:system_file:s0`, bind-mounts, clears stale RRO cache on `/overlay/`, inspects `dmesg` AVCs, `logcat`, tombstones, UI hierarchy, HiLauncher state, and live KernelSU `sepolicy`):
   ```bash
   opreker adb status
   opreker adb mount <local> <remote>
   opreker adb unmount <remote>
   opreker adb resetprop k1=v1 [k2=v2 ...]
   opreker adb restart [--lights]
+  opreker adb avc [--filter <text>] [--tail <n>] [--raw]
+  opreker adb logcat [--pkg <pkg>] [--grep <text>] [--tail <n>] [--clear]
+  opreker adb tombstone [--list] [--grep <text>]
+  opreker adb ui [--grep <text>] [--save <path>]
+  opreker adb launcher [--reset-state [--no-backup]]
+  opreker adb sepolicy [<rule>...] [--file <sepolicy.rule>]
+  ```
+- **Patch SELinux CIL `mlstrustedobject`** (pure-Rust, idempotent):
+  ```bash
+  opreker patch-cil <file.cil> --mlstrustedobject <type1,type2,...> [-o <out.cil>] [--backup-dir <dir>]
   ```
 - **Patch RRO/APK resources** (strip XML + `public.xml` entries, rebuild, zipalign, sign):
   ```bash

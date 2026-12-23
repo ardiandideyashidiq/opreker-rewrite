@@ -266,6 +266,94 @@ pub fn grep_ascii_strings(path: &Path, pattern: &str, max_hits: usize) -> Result
     Ok(hits.into_iter().collect())
 }
 
+/// Result of patching `(typeattributeset mlstrustedobject (...))` in a SELinux CIL file.
+#[derive(Debug, Clone)]
+pub struct CilPatchReport {
+    pub out_path: PathBuf,
+    pub backup_path: Option<PathBuf>,
+    pub added_types: Vec<String>,
+}
+
+/// Idempotently add `types` to `(typeattributeset mlstrustedobject (...))` in a SELinux CIL file.
+pub fn patch_cil_mlstrustedobject(
+    cil_path: &Path,
+    out_path: &Path,
+    types: &[String],
+    backup_dir: Option<&Path>,
+) -> Result<CilPatchReport> {
+    if types.is_empty() {
+        return Err(Error::InvalidFormat(
+            "no types provided for --mlstrustedobject".into(),
+        ));
+    }
+    let content = fs::read_to_string(cil_path)?;
+    let prefix = "(typeattributeset mlstrustedobject (";
+
+    let mut found = false;
+    let mut added_types = Vec::new();
+    let mut updated_lines = Vec::new();
+
+    for line in content.lines() {
+        if !found
+            && line.starts_with(prefix)
+            && line.ends_with("))")
+        {
+            found = true;
+            let inner = &line[prefix.len()..line.len() - 2];
+            let existing: BTreeSet<&str> = inner.split_whitespace().collect();
+            let mut new_line = format!("{prefix}{inner}");
+            for ty in types {
+                let ty = ty.trim();
+                if ty.is_empty() || existing.contains(ty) || added_types.iter().any(|a| a == ty) {
+                    continue;
+                }
+                new_line.push(' ');
+                new_line.push_str(ty);
+                added_types.push(ty.to_string());
+            }
+            new_line.push_str("))");
+            updated_lines.push(new_line);
+        } else {
+            updated_lines.push(line.to_string());
+        }
+    }
+
+    if !found {
+        return Err(Error::InvalidFormat(format!(
+            "could not find single-line '(typeattributeset mlstrustedobject (...))' in {}",
+            cil_path.display()
+        )));
+    }
+
+    let backup_path = if !added_types.is_empty() {
+        if let Some(dir) = backup_dir {
+            fs::create_dir_all(dir)?;
+            let fname = cil_path.file_name().unwrap_or_default();
+            let dest = dir.join(fname);
+            fs::copy(cil_path, &dest)?;
+            Some(dest)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if !added_types.is_empty() || out_path != cil_path {
+        let mut out_text = updated_lines.join("\n");
+        if content.ends_with('\n') {
+            out_text.push('\n');
+        }
+        fs::write(out_path, out_text)?;
+    }
+
+    Ok(CilPatchReport {
+        out_path: out_path.to_path_buf(),
+        backup_path,
+        added_types,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -277,5 +365,29 @@ mod tests {
         let hits = grep_ascii_strings(&tmp, "OPTICAL_FINGERPRINT", 50).unwrap();
         let _ = fs::remove_file(&tmp);
         assert_eq!(hits, vec!["ro.optical_fingerprint_support"]);
+    }
+
+    #[test]
+    fn patch_cil_mlstrustedobject_is_idempotent() {
+        let tmp = std::env::temp_dir().join(format!("opreker_cil_{}.cil", std::process::id()));
+        fs::write(
+            &tmp,
+            "(typeattributeset mlstrustedobject (ashmem_device sysfs_torch_file))\n",
+        )
+        .unwrap();
+        let types = vec![
+            "sysfs_torch_file".to_string(),
+            "sysfs_sub_torch_file".to_string(),
+        ];
+        let r1 = patch_cil_mlstrustedobject(&tmp, &tmp, &types, None).unwrap();
+        assert_eq!(r1.added_types, vec!["sysfs_sub_torch_file"]);
+        let r2 = patch_cil_mlstrustedobject(&tmp, &tmp, &types, None).unwrap();
+        assert!(r2.added_types.is_empty());
+        let text = fs::read_to_string(&tmp).unwrap();
+        let _ = fs::remove_file(&tmp);
+        assert_eq!(
+            text,
+            "(typeattributeset mlstrustedobject (ashmem_device sysfs_torch_file sysfs_sub_torch_file))\n"
+        );
     }
 }
