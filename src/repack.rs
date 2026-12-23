@@ -12,7 +12,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use tracing::info;
+
 use crate::erofs::{FsEntryMeta, ImageMeta};
+use crate::progress::byte_bar;
 use crate::{Error, Result};
 
 const TAR_BLOCK: usize = 512;
@@ -116,6 +119,18 @@ pub fn repack_erofs(src_dir: &Path, opts: &RepackOptions) -> Result<RepackReport
     collect_rootfs_entries(&rootfs_dir, Path::new(""), &mut disk_entries)?;
     disk_entries.sort_by(|a, b| a.0.cmp(&b.0));
 
+    let total_file_bytes: u64 = disk_entries
+        .iter()
+        .filter(|(_, _, kind)| kind == "file")
+        .filter_map(|(_, path, _)| fs::metadata(path).ok().map(|m| m.len()))
+        .sum();
+    let label = opts
+        .out_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("mkfs.erofs");
+    let pb = byte_bar(total_file_bytes, label);
+
     let mut seen_paths = HashSet::with_capacity(disk_entries.len() + 1);
     let mut preserved_entries = 0usize;
     let mut added_entries = 0usize;
@@ -190,6 +205,7 @@ pub fn repack_erofs(src_dir: &Path, opts: &RepackOptions) -> Result<RepackReport
                     Some(&mut f),
                     &mut copy_buf,
                 )?;
+                pb.inc(len);
             }
         }
     }
@@ -202,6 +218,7 @@ pub fn repack_erofs(src_dir: &Path, opts: &RepackOptions) -> Result<RepackReport
     let status = child
         .wait()
         .map_err(|err| Error::InvalidFormat(format!("failed waiting on mkfs.erofs: {err}")))?;
+    pb.finish_and_clear();
     if !status.success() {
         return Err(Error::InvalidFormat(format!(
             "mkfs.erofs failed with status {status}"
@@ -215,6 +232,16 @@ pub fn repack_erofs(src_dir: &Path, opts: &RepackOptions) -> Result<RepackReport
         .count();
 
     let size_bytes = fs::metadata(&opts.out_path)?.len();
+    let elapsed = start.elapsed();
+    info!(
+        out = %opts.out_path.display(),
+        size_bytes,
+        preserved = preserved_entries,
+        added = added_entries,
+        removed = removed_entries,
+        elapsed_ms = elapsed.as_millis() as u64,
+        "repacked EROFS image (mkfs.erofs)"
+    );
 
     Ok(RepackReport {
         out_path: opts.out_path.clone(),
@@ -223,7 +250,7 @@ pub fn repack_erofs(src_dir: &Path, opts: &RepackOptions) -> Result<RepackReport
         added_entries,
         removed_entries,
         auto_labeled,
-        elapsed: start.elapsed(),
+        elapsed,
     })
 }
 

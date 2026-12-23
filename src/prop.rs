@@ -16,11 +16,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use tracing::info;
+
 use crate::debloat::fast_copy_file;
 use crate::erofs::{
     EROFS_SUPER_OFFSET, ErofsSuperblock, ParsedInode, read_dir_entries, read_inode, read_superblock,
 };
 use crate::erofs_writer::crc32c_raw;
+use crate::progress::spinner;
 use crate::{Error, Result};
 
 const EROFS_FT_DIR: u8 = 2;
@@ -52,6 +55,10 @@ pub struct PropWriteReport {
 
 /// Scan an EROFS image directly (no unpack) and return all `*.prop` files.
 pub fn scan_prop_files(image_path: &Path) -> Result<(ErofsSuperblock, Vec<PropFile>)> {
+    let pb = spinner(&format!(
+        "scanning .prop files in {}",
+        image_path.file_name().and_then(|s| s.to_str()).unwrap_or("image")
+    ));
     let file = File::open(image_path)?;
     let sb = read_superblock(&file)?;
 
@@ -59,6 +66,8 @@ pub fn scan_prop_files(image_path: &Path) -> Result<(ErofsSuperblock, Vec<PropFi
     let mut found = Vec::new();
     walk_props(&file, &sb, sb.root_nid, "/", &mut visited, &mut found)?;
     found.sort_by(|a, b| a.path.cmp(&b.path));
+    pb.finish_and_clear();
+    info!(image = %image_path.display(), count = found.len(), "scanned .prop files");
     Ok((sb, found))
 }
 
@@ -305,13 +314,24 @@ pub fn write_prop_surgical(
         .ok_or_else(|| Error::InvalidFormat("EROFS block count overflow".into()))?;
     update_superblock_blocks(&file, &sb, updated_blocks)?;
 
+    let elapsed = start.elapsed();
+    info!(
+        prop = %prop.path,
+        out = %target_path.display(),
+        old_size = inode.size,
+        new_size,
+        new_blkaddr,
+        elapsed_ms = elapsed.as_millis() as u64,
+        "updated .prop surgically"
+    );
+
     Ok(PropWriteReport {
         out_path: target_path.to_path_buf(),
         prop_path: prop.path.clone(),
         old_size: inode.size,
         new_size,
         new_blkaddr,
-        elapsed: start.elapsed(),
+        elapsed,
     })
 }
 

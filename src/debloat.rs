@@ -13,12 +13,15 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use tracing::info;
+
 use crate::erofs::{
     EROFS_SUPER_OFFSET, ErofsSuperblock, ParsedInode, dump_erofs_path, read_dir_entries,
     read_inode, read_superblock,
 };
 use crate::erofs_writer::crc32c_raw;
 use crate::json::JsonValue;
+use crate::progress::{byte_bar, spinner};
 use crate::{Error, Result};
 
 const EROFS_FT_DIR: u8 = 2;
@@ -207,6 +210,10 @@ impl DebloatConfig {
 
 /// Scan an EROFS image directly (no unpack) and return app targets sorted descending by disk size.
 pub fn scan_app_targets(image_path: &Path) -> Result<(ErofsSuperblock, Vec<AppTarget>)> {
+    let pb = spinner(&format!(
+        "scanning APKs in {}",
+        image_path.file_name().and_then(|s| s.to_str()).unwrap_or("image")
+    ));
     let file = File::open(image_path)?;
     let sb = read_superblock(&file)?;
 
@@ -276,6 +283,8 @@ pub fn scan_app_targets(image_path: &Path) -> Result<(ErofsSuperblock, Vec<AppTa
             .then_with(|| b.logical_bytes.cmp(&a.logical_bytes))
             .then_with(|| a.path.cmp(&b.path))
     });
+    pb.finish_and_clear();
+    info!(image = %image_path.display(), apps = targets.len(), "scanned EROFS APKs");
 
     Ok((sb, targets))
 }
@@ -1077,6 +1086,11 @@ pub(crate) fn fast_copy_file(src_path: &Path, dst_path: &Path) -> Result<()> {
     let dst = File::create(dst_path)?;
     let len = src.metadata()?.len();
     let _ = dst.set_len(len);
+    let label = dst_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("copying");
+    let pb = byte_bar(len, label);
 
     #[cfg(target_os = "linux")]
     {
@@ -1113,13 +1127,16 @@ pub(crate) fn fast_copy_file(src_path: &Path, dst_path: &Path) -> Result<()> {
                 ok = false;
                 break;
             }
+            pb.inc(n as u64);
             rem -= n as u64;
         }
         if ok {
+            pb.finish_and_clear();
             return Ok(());
         }
     }
 
+    pb.finish_and_clear();
     fs::copy(src_path, dst_path)?;
     Ok(())
 }

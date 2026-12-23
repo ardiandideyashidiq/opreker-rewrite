@@ -13,7 +13,10 @@ use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use tracing::info;
+
 use crate::erofs::{EROFS_SUPER_MAGIC, EROFS_SUPER_OFFSET, ImageMeta};
+use crate::progress::{byte_bar, spinner};
 use crate::repack::{RepackOptions, RepackReport, ResolvedEntry, collect_rootfs_entries, resolve_entry_meta};
 use crate::{Error, Result};
 
@@ -82,6 +85,7 @@ pub fn repack_erofs_pure(src_dir: &Path, opts: &RepackOptions) -> Result<RepackR
         fs::create_dir_all(parent)?;
     }
 
+    let scan_pb = spinner("scanning rootfs and planning EROFS layout");
     let mut disk_entries = Vec::new();
     collect_rootfs_entries(&rootfs_dir, Path::new(""), &mut disk_entries)?;
     disk_entries.sort_by(|a, b| a.0.cmp(&b.0));
@@ -311,7 +315,20 @@ pub fn repack_erofs_pure(src_dir: &Path, opts: &RepackOptions) -> Result<RepackR
         writer.write_all(&vec![0u8; meta_pad as usize])?;
     }
 
-    // Write data zone.
+    // Write data zone with live byte progress bar.
+    let total_file_bytes: u64 = planned
+        .iter()
+        .filter(|e| e.kind == "file")
+        .map(|e| e.file_size)
+        .sum();
+    scan_pb.finish_and_clear();
+    let label = opts
+        .out_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("repack");
+    let pb = byte_bar(total_file_bytes, label);
+
     let mut copy_buf = vec![0u8; COPY_BUF_SIZE];
     let zero_block = [0u8; BLOCK_SIZE_USIZE];
     for entry in &planned {
@@ -338,6 +355,7 @@ pub fn repack_erofs_pure(src_dir: &Path, opts: &RepackOptions) -> Result<RepackR
                         let want = remaining.min(copy_buf.len() as u64) as usize;
                         let n = f.read(&mut copy_buf[..want])?;
                         if n == 0 {
+                            pb.finish_and_clear();
                             return Err(io::Error::new(
                                 io::ErrorKind::UnexpectedEof,
                                 format!("file shrank while repacking: {}", entry.logical_path),
@@ -345,6 +363,7 @@ pub fn repack_erofs_pure(src_dir: &Path, opts: &RepackOptions) -> Result<RepackR
                             .into());
                         }
                         writer.write_all(&copy_buf[..n])?;
+                        pb.inc(n as u64);
                         remaining -= n as u64;
                     }
                     let rem = (entry.file_size % BLOCK_SIZE) as usize;
@@ -357,6 +376,7 @@ pub fn repack_erofs_pure(src_dir: &Path, opts: &RepackOptions) -> Result<RepackR
     }
 
     writer.flush()?;
+    pb.finish_and_clear();
     let mut inner = writer
         .into_inner()
         .map_err(|err| Error::Io(err.into_error()))?;
@@ -368,6 +388,17 @@ pub fn repack_erofs_pure(src_dir: &Path, opts: &RepackOptions) -> Result<RepackR
         .filter(|p| !seen_paths.contains(*p))
         .count();
 
+    let elapsed = start.elapsed();
+    info!(
+        out = %opts.out_path.display(),
+        size_bytes = final_size,
+        preserved = preserved_entries,
+        added = added_entries,
+        removed = removed_entries,
+        elapsed_ms = elapsed.as_millis() as u64,
+        "repacked EROFS image (pure-rust)"
+    );
+
     Ok(RepackReport {
         out_path: opts.out_path.clone(),
         size_bytes: final_size,
@@ -375,7 +406,7 @@ pub fn repack_erofs_pure(src_dir: &Path, opts: &RepackOptions) -> Result<RepackR
         added_entries,
         removed_entries,
         auto_labeled,
-        elapsed: start.elapsed(),
+        elapsed,
     })
 }
 

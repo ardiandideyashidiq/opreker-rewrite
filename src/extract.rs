@@ -6,7 +6,11 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use indicatif::{MultiProgress, ProgressBar};
+use tracing::{debug, info};
+
 use crate::lp::{LpExtent, LpPartition};
+use crate::progress::byte_bar;
 use crate::sparse::{ImageMap, MappedSpan};
 use crate::{Error, Result};
 
@@ -81,25 +85,33 @@ pub fn extract_partitions(
         .map(|&p| (p, out_dir.join(format!("{}.img", p.name))))
         .collect();
 
+    let mp = MultiProgress::new();
+    let bars: Vec<ProgressBar> = tasks
+        .iter()
+        .map(|(part, _)| mp.add(byte_bar(part.size_bytes, &part.name)))
+        .collect();
+
     if worker_count == 1 {
         let src = File::open(super_path)?;
         return tasks
             .iter()
-            .map(|(part, dst_path)| extract_one(&src, map, part, dst_path))
+            .zip(bars.iter())
+            .map(|((part, dst_path), pb)| extract_one(&src, map, part, dst_path, pb))
             .collect();
     }
 
     let chunk_size = tasks.len().div_ceil(worker_count);
+    let indexed: Vec<(&(&LpPartition, PathBuf), &ProgressBar)> = tasks.iter().zip(bars.iter()).collect();
     let mut reports = Vec::with_capacity(tasks.len());
 
     std::thread::scope(|scope| -> Result<()> {
         let mut handles = Vec::with_capacity(worker_count);
-        for slice in tasks.chunks(chunk_size) {
+        for slice in indexed.chunks(chunk_size) {
             handles.push(scope.spawn(move || -> Result<Vec<ExtractReport>> {
                 let src = File::open(super_path)?;
                 let mut local = Vec::with_capacity(slice.len());
-                for (part, dst_path) in slice {
-                    local.push(extract_one(&src, map, part, dst_path)?);
+                for &((part, dst_path), pb) in slice {
+                    local.push(extract_one(&src, map, part, dst_path, pb)?);
                 }
                 Ok(local)
             }));
@@ -130,9 +142,11 @@ fn extract_one(
     map: &ImageMap,
     partition: &LpPartition,
     dst_path: &Path,
+    pb: &ProgressBar,
 ) -> Result<ExtractReport> {
     let start = Instant::now();
     let spans = resolve_partition_spans(map, partition)?;
+    debug!(partition = %partition.name, spans = spans.len(), bytes = partition.size_bytes, "starting partition extract");
 
     let dst = File::create(dst_path)?;
     dst.set_len(partition.size_bytes)?;
@@ -159,6 +173,7 @@ fn extract_one(
                     len,
                     &mut use_cfr,
                     &mut copy_buf,
+                    pb,
                 )?;
                 copied_bytes += len;
             }
@@ -168,14 +183,26 @@ fn extract_one(
                 len,
             } => {
                 write_fill_span(&dst, pattern, dst_offset, len, &mut fill_buf)?;
+                pb.inc(len);
                 filled_bytes += len;
             }
             MappedSpan::Zero { len, .. } => {
                 // File was already extended with set_len(), leaving a sparse zero hole.
+                pb.inc(len);
                 sparse_bytes += len;
             }
         }
     }
+
+    pb.finish_and_clear();
+    let elapsed = start.elapsed();
+    info!(
+        partition = %partition.name,
+        copied_bytes,
+        sparse_bytes,
+        elapsed_ms = elapsed.as_millis() as u64,
+        "extracted partition"
+    );
 
     Ok(ExtractReport {
         name: partition.name.clone(),
@@ -184,10 +211,11 @@ fn extract_one(
         copied_bytes,
         filled_bytes,
         sparse_bytes,
-        elapsed: start.elapsed(),
+        elapsed,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn copy_raw_span(
     src: &File,
     dst: &File,
@@ -196,10 +224,11 @@ fn copy_raw_span(
     mut remaining: u64,
     use_cfr: &mut bool,
     fallback_buf: &mut Vec<u8>,
+    pb: &ProgressBar,
 ) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     if *use_cfr {
-        match try_copy_file_range_loop(src, dst, &mut src_off, &mut dst_off, &mut remaining) {
+        match try_copy_file_range_loop(src, dst, &mut src_off, &mut dst_off, &mut remaining, pb) {
             Ok(()) => return Ok(()),
             Err(err) => {
                 if matches!(
@@ -225,6 +254,7 @@ fn copy_raw_span(
         let to_read = remaining.min(fallback_buf.len() as u64) as usize;
         src.read_exact_at(&mut fallback_buf[..to_read], src_off)?;
         dst.write_all_at(&fallback_buf[..to_read], dst_off)?;
+        pb.inc(to_read as u64);
         src_off += to_read as u64;
         dst_off += to_read as u64;
         remaining -= to_read as u64;
@@ -275,6 +305,7 @@ fn try_copy_file_range_loop(
     src_off: &mut u64,
     dst_off: &mut u64,
     remaining: &mut u64,
+    pb: &ProgressBar,
 ) -> io::Result<()> {
     use std::os::unix::io::AsRawFd;
 
@@ -313,6 +344,7 @@ fn try_copy_file_range_loop(
         }
 
         let n = copied as u64;
+        pb.inc(n);
         *src_off += n;
         *dst_off += n;
         *remaining -= n;

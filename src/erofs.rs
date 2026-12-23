@@ -12,7 +12,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
+use tracing::{debug, info};
+
 use crate::json::JsonValue;
+use crate::progress::spinner;
 use crate::{Error, Result};
 
 /// EROFS superblock magic (`0xE0F5E1E2`).
@@ -116,9 +119,14 @@ pub fn unpack_erofs(image_path: &Path, out_dir: &Path) -> Result<ErofsUnpackRepo
     let file = File::open(image_path)?;
     let sb = read_superblock(&file)?;
 
+    let pb = spinner(&format!(
+        "scanning metadata for {}",
+        image_path.file_name().and_then(|s| s.to_str()).unwrap_or("image")
+    ));
     let mut entries = BTreeMap::new();
     let mut visited = HashSet::new();
     walk_dir(&file, &sb, sb.root_nid, "/", &mut visited, &mut entries)?;
+    debug!(entries = entries.len(), "scanned EROFS metadata");
 
     let default_selinux = infer_default_selinux(&entries);
     let mount_point = infer_mount_point(image_path);
@@ -142,6 +150,12 @@ pub fn unpack_erofs(image_path: &Path, out_dir: &Path) -> Result<ErofsUnpackRepo
     }
     fs::create_dir_all(&rootfs_dir)?;
 
+    pb.set_message(format!(
+        "extracting {} entries from {}",
+        meta.entries.len(),
+        image_path.file_name().and_then(|s| s.to_str()).unwrap_or("image")
+    ));
+
     // Delegate file extraction/decompression to fsck.erofs without root chown/xattr errors.
     let status = Command::new("fsck.erofs")
         .arg("--no-preserve-owner")
@@ -153,6 +167,7 @@ pub fn unpack_erofs(image_path: &Path, out_dir: &Path) -> Result<ErofsUnpackRepo
         .map_err(|err| Error::InvalidFormat(format!("failed to run fsck.erofs: {err}")))?;
 
     if !status.success() {
+        pb.finish_and_clear();
         return Err(Error::InvalidFormat(format!(
             "fsck.erofs failed with status {status} on {}",
             image_path.display()
@@ -161,13 +176,22 @@ pub fn unpack_erofs(image_path: &Path, out_dir: &Path) -> Result<ErofsUnpackRepo
 
     let meta_path = out_dir.join("meta.json");
     fs::write(&meta_path, meta.to_json().to_pretty_string())?;
+    pb.finish_and_clear();
+    let elapsed = start.elapsed();
+    info!(
+        image = %image_path.display(),
+        entries = meta.entries.len(),
+        mount_point = %mount_point,
+        elapsed_ms = elapsed.as_millis() as u64,
+        "unpacked EROFS image"
+    );
 
     Ok(ErofsUnpackReport {
         image_path: image_path.to_path_buf(),
         out_dir: out_dir.to_path_buf(),
         entry_count: meta.entries.len(),
         mount_point,
-        elapsed: start.elapsed(),
+        elapsed,
     })
 }
 
@@ -187,6 +211,7 @@ pub fn dump_erofs_path(image_path: &Path, logical_path: &str, out_dir: &Path) ->
         fs::create_dir_all(parent)?;
     }
 
+    let pb = spinner(&format!("dumping {norm}"));
     let status = Command::new("fsck.erofs")
         .arg("--no-preserve-owner")
         .arg("--overwrite")
@@ -196,6 +221,7 @@ pub fn dump_erofs_path(image_path: &Path, logical_path: &str, out_dir: &Path) ->
         .arg(image_path)
         .status()
         .map_err(|err| Error::InvalidFormat(format!("failed to run fsck.erofs: {err}")))?;
+    pb.finish_and_clear();
 
     if !status.success() {
         return Err(Error::InvalidFormat(format!(
@@ -203,6 +229,7 @@ pub fn dump_erofs_path(image_path: &Path, logical_path: &str, out_dir: &Path) ->
             image_path.display()
         )));
     }
+    debug!(path = %norm, dest = %dest.display(), "dumped EROFS path");
 
     Ok(dest)
 }
