@@ -12,6 +12,12 @@ const HASH_SIZE: usize = 1 << HASH_BITS;
 const CHAIN_SIZE: usize = 1 << 16;
 const CHAIN_MASK: usize = CHAIN_SIZE - 1;
 const NIL: u32 = u32::MAX;
+/// Stop searching the hash chain once a match is already this long.
+const NICE_MATCH_LEN: usize = 48;
+/// Skip lazy lookahead when a match is already at least this long.
+const LAZY_SKIP_LEN: usize = 24;
+/// On incompressible runs, step forward faster after this many misses without a match.
+const SKIP_STRENGTH: u32 = 4;
 
 /// Reusable hash-chain state for encoding multiple blocks without reallocating tables.
 pub struct Lz4HcState {
@@ -68,24 +74,37 @@ impl Lz4HcState {
         let mut ip = start_pos;
         let mut anchor = start_pos;
         let mut op = 0usize;
+        let mut miss_count: u32 = 0;
 
         while ip <= mf_limit {
-            self.insert_up_to(src, indexed_up_to, ip);
+            if miss_count >= (1 << SKIP_STRENGTH) {
+                // Incompressible run: insert only the sampled position instead of every byte.
+                self.insert_pos(src, ip);
+                if *indexed_up_to <= ip {
+                    *indexed_up_to = ip + 1;
+                }
+            } else {
+                self.insert_up_to(src, indexed_up_to, ip);
+            }
             let (mut ml, mut offset) =
                 self.find_best_match_bounded(src, ip, start_pos, match_limit);
 
             if ml < MIN_MATCH {
-                ip += 1;
+                // Accelerate past incompressible runs instead of probing every byte.
+                let step = 1 + (miss_count >> SKIP_STRENGTH) as usize;
+                miss_count = miss_count.saturating_add(1);
+                ip += step;
                 // Early exit if pure literals already exceed one output pcluster.
-                let lit_len = ip - anchor;
+                let lit_len = ip.min(mf_limit + 1) - anchor;
                 if op + last_literals_encoded_len(lit_len) > max_out {
                     break;
                 }
                 continue;
             }
+            miss_count = 0;
 
-            // Lazy matching (1-step + 2-step) with warm hash chain.
-            while ip < mf_limit {
+            // Lazy matching (1-step) with warm hash chain; skip when match is already good.
+            if ml < LAZY_SKIP_LEN && ip < mf_limit {
                 self.insert_up_to(src, indexed_up_to, ip + 1);
                 let (ml2, off2) =
                     self.find_best_match_bounded(src, ip + 1, start_pos, match_limit);
@@ -93,19 +112,6 @@ impl Lz4HcState {
                     ip += 1;
                     ml = ml2;
                     offset = off2;
-                } else if ip + 2 <= mf_limit && ml2 >= MIN_MATCH {
-                    self.insert_up_to(src, indexed_up_to, ip + 2);
-                    let (ml3, off3) =
-                        self.find_best_match_bounded(src, ip + 2, start_pos, match_limit);
-                    if ml3 > ml + 1 {
-                        ip += 2;
-                        ml = ml3;
-                        offset = off3;
-                    } else {
-                        break;
-                    }
-                } else {
-                    break;
                 }
             }
 
@@ -225,6 +231,16 @@ impl Lz4HcState {
     }
 
     #[inline]
+    fn insert_pos(&mut self, src: &[u8], pos: usize) {
+        if pos + MIN_MATCH <= src.len() {
+            let h = hash4(src, pos);
+            let prev = self.head[h];
+            self.chain[pos & CHAIN_MASK] = prev;
+            self.head[h] = pos as u32;
+        }
+    }
+
+    #[inline]
     fn insert_up_to(&mut self, src: &[u8], indexed_up_to: &mut usize, target: usize) {
         let limit = src.len().saturating_sub(MIN_MATCH);
         let end = target.min(limit);
@@ -260,25 +276,29 @@ impl Lz4HcState {
         }
 
         let target_head = read_u32_le(src, pos);
-        let mut best_len = 0usize;
+        let mut best_len = MIN_MATCH - 1;
         let mut best_off = 0usize;
+        let mut reject_byte = src[pos + best_len];
         let mut attempts = 0usize;
+        let nice_len = NICE_MATCH_LEN.min(max_len);
+        let target_slice = &src[pos..pos + max_len];
 
         while cand != NIL && attempts < self.max_attempts {
             let c = cand as usize;
             if c < min_pos {
                 break;
             }
-            if c < pos && read_u32_le(src, c) == target_head {
-                let mut mlen = MIN_MATCH;
-                while mlen < max_len && src[c + mlen] == src[pos + mlen] {
-                    mlen += 1;
-                }
-                if mlen > best_len {
-                    best_len = mlen;
-                    best_off = pos - c;
-                    if best_len == max_len {
-                        break;
+            if c < pos {
+                // Fast reject on the byte at `best_len` before checking full header/match.
+                if src[c + best_len] == reject_byte && read_u32_le(src, c) == target_head {
+                    let mlen = common_prefix_len(&src[c..c + max_len], target_slice, MIN_MATCH);
+                    if mlen > best_len {
+                        best_len = mlen;
+                        best_off = pos - c;
+                        if best_len >= nice_len {
+                            break;
+                        }
+                        reject_byte = src[pos + best_len];
                     }
                 }
             }
@@ -286,7 +306,11 @@ impl Lz4HcState {
             attempts += 1;
         }
 
-        (best_len, best_off)
+        if best_len >= MIN_MATCH {
+            (best_len, best_off)
+        } else {
+            (0, 0)
+        }
     }
 }
 
@@ -345,8 +369,27 @@ pub fn compress_into(src: &[u8], dst: &mut [u8], max_attempts: usize) -> Option<
 }
 
 #[inline]
+fn common_prefix_len(a: &[u8], b: &[u8], start: usize) -> usize {
+    let max_len = a.len().min(b.len());
+    let mut i = start;
+    while i + 8 <= max_len {
+        let wa = u64::from_le_bytes(a[i..i + 8].try_into().unwrap());
+        let wb = u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
+        let diff = wa ^ wb;
+        if diff != 0 {
+            return i + (diff.trailing_zeros() as usize >> 3);
+        }
+        i += 8;
+    }
+    while i < max_len && a[i] == b[i] {
+        i += 1;
+    }
+    i
+}
+
+#[inline]
 fn read_u32_le(src: &[u8], pos: usize) -> u32 {
-    u32::from_le_bytes([src[pos], src[pos + 1], src[pos + 2], src[pos + 3]])
+    u32::from_le_bytes(src[pos..pos + 4].try_into().unwrap())
 }
 
 #[inline]

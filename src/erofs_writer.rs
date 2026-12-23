@@ -25,7 +25,7 @@ const BLOCK_SIZE: u64 = 4096;
 const BLOCK_SIZE_USIZE: usize = 4096;
 const BLKSZBITS: u8 = 12;
 const META_BLKADDR: u32 = 1;
-const COPY_BUF_SIZE: usize = 256 * 1024;
+const COPY_BUF_SIZE: usize = 4 * 1024 * 1024;
 
 const EROFS_FEATURE_COMPAT_SB_CHKSUM: u32 = 0x0000_0001;
 const EROFS_FEATURE_COMPAT_MTIME: u32 = 0x0000_0002;
@@ -329,6 +329,7 @@ fn repack_erofs_inner(
     let mut cur_block = data_start_block;
     let mut copy_buf = vec![0u8; COPY_BUF_SIZE];
     let zero_block = [0u8; BLOCK_SIZE_USIZE];
+    let scan_elapsed = start.elapsed();
     let pool = if compress {
         Some(
             rayon::ThreadPoolBuilder::new()
@@ -340,73 +341,26 @@ fn repack_erofs_inner(
         None
     };
 
-    // Pre-compress all Layout 1 files in parallel batches via rayon (bounded RAM, all cores busy).
     let use_hc = opts
         .compressor
         .as_deref()
         .is_some_and(|c| c.starts_with("lz4hc"));
-    let comp_indices: Vec<usize> = planned
+    let hc_attempts = if use_hc {
+        // Balance compression ratio vs speed for pure-Rust repack.
+        16usize
+    } else {
+        0usize
+    };
+    let mut comp_indices: Vec<usize> = planned
         .iter()
         .enumerate()
         .filter_map(|(i, e)| (e.layout == EROFS_INODE_FLAT_COMPRESSION_LEGACY).then_some(i))
         .collect();
-    let mut comp_results: HashMap<usize, CompressedFileData> = HashMap::new();
-    if let Some(pool_ref) = pool.as_ref() {
-        let comp_total: u64 = comp_indices.iter().map(|&i| planned[i].file_size).sum();
-        let comp_pb = byte_bar(comp_total, &format!("compress {label}"));
-        let mut batch = Vec::new();
-        let mut batch_bytes = 0u64;
-        const BATCH_LIMIT: u64 = 128 * 1024 * 1024;
-        for idx in comp_indices {
-            batch_bytes += planned[idx].file_size;
-            batch.push((idx, planned[idx].full_path.clone()));
-            if batch_bytes >= BATCH_LIMIT {
-                let done: Result<Vec<(usize, CompressedFileData)>> = pool_ref.install(|| {
-                    batch
-                        .par_iter()
-                        .map_init(
-                            || (use_hc.then(|| crate::lz4hc::Lz4HcState::new(96)), vec![0u8; 32 * 1024 + 512]),
-                            |(hc_state, tmp), (i, p)| {
-                                let bytes = fs::read(p)?;
-                                let len = bytes.len() as u64;
-                                let cdata = compress_file_vle_lz4(&bytes, hc_state.as_mut(), tmp);
-                                comp_pb.inc(len);
-                                Ok((*i, cdata))
-                            },
-                        )
-                        .collect()
-                });
-                for (i, d) in done? {
-                    comp_results.insert(i, d);
-                }
-                batch.clear();
-                batch_bytes = 0;
-            }
-        }
-        if !batch.is_empty() {
-            let done: Result<Vec<(usize, CompressedFileData)>> = pool_ref.install(|| {
-                batch
-                    .par_iter()
-                    .map_init(
-                        || (use_hc.then(|| crate::lz4hc::Lz4HcState::new(96)), vec![0u8; 32 * 1024 + 512]),
-                        |(hc_state, tmp), (i, p)| {
-                            let bytes = fs::read(p)?;
-                            let len = bytes.len() as u64;
-                            let cdata = compress_file_vle_lz4(&bytes, hc_state.as_mut(), tmp);
-                            comp_pb.inc(len);
-                            Ok((*i, cdata))
-                        },
-                    )
-                    .collect()
-            });
-            for (i, d) in done? {
-                comp_results.insert(i, d);
-            }
-        }
-        comp_pb.finish_and_clear();
-    }
+    // LPT scheduling: start largest files first so tail latency stays flat across all cores.
+    comp_indices.sort_by_key(|&i| std::cmp::Reverse(planned[i].file_size));
 
-    for (entry_idx, entry) in planned.iter_mut().enumerate() {
+    // Write non-compressed entries (dirs, symlinks, small/plain files) upfront.
+    for entry in &mut planned {
         match entry.kind.as_str() {
             "dir" => {
                 if !entry.dir_blocks.is_empty() {
@@ -432,21 +386,7 @@ fn repack_erofs_inner(
                     cur_block += entry.symlink_target.len().div_ceil(BLOCK_SIZE_USIZE) as u64;
                 }
             }
-            _ if entry.layout == EROFS_INODE_FLAT_COMPRESSION_LEGACY => {
-                let cdata = comp_results.remove(&entry_idx).unwrap();
-                let base_blkaddr = u32::try_from(cur_block).map_err(|_| {
-                    Error::InvalidFormat("EROFS image exceeds 16 TiB block limit".into())
-                })?;
-                let z_idx = build_legacy_z_index(entry.file_size, &cdata.extents, base_blkaddr);
-                for blk in &cdata.blocks {
-                    writer.write_all(blk)?;
-                }
-                let pclusters = cdata.blocks.len() as u32;
-                cur_block += u64::from(pclusters);
-                entry.raw_blkaddr = pclusters; // compressed_blocks
-                entry.z_index_bytes = z_idx;
-                pb.inc(entry.file_size);
-            }
+            _ if entry.layout == EROFS_INODE_FLAT_COMPRESSION_LEGACY => {}
             _ => {
                 if entry.file_size > 0 {
                     entry.raw_blkaddr = u32::try_from(cur_block).map_err(|_| {
@@ -478,6 +418,72 @@ fn repack_erofs_inner(
             }
         }
     }
+
+    let write_plain_elapsed = start.elapsed();
+    // Stream compressed files from rayon workers through a bounded channel so disk writes
+    // overlap with compression, all CPU cores stay busy (no batch barriers), and RSS stays bounded.
+    if let Some(pool_ref) = pool.as_ref()
+        && !comp_indices.is_empty()
+    {
+        let comp_jobs: Vec<(usize, PathBuf)> = comp_indices
+            .iter()
+            .map(|&i| (i, planned[i].full_path.clone()))
+            .collect();
+        let chan_cap = (opts.jobs.max(1) * 2).min(32);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(usize, CompressedFileData)>>(chan_cap);
+        let mut write_result: Result<()> = Ok(());
+        std::thread::scope(|s| {
+            let producer = s.spawn(move || {
+                pool_ref.install(|| {
+                    comp_jobs.par_iter().for_each(|(i, p)| {
+                        let res = fs::read(p).map_err(Error::Io).map(|bytes| {
+                            let cdata = if bytes.len() >= 2 * 1024 * 1024 {
+                                compress_file_vle_lz4_parallel(&bytes, use_hc, hc_attempts)
+                            } else {
+                                with_thread_scratch(use_hc, hc_attempts, |hc_state, tmp| {
+                                    compress_file_vle_lz4(&bytes, hc_state, tmp)
+                                })
+                            };
+                            (*i, cdata)
+                        });
+                        let _ = tx.send(res);
+                    });
+                });
+            });
+
+            while let Ok(msg) = rx.recv() {
+                if write_result.is_err() {
+                    continue;
+                }
+                let step: Result<()> = (|| {
+                    let (entry_idx, cdata) = msg?;
+                    let base_blkaddr = u32::try_from(cur_block).map_err(|_| {
+                        Error::InvalidFormat("EROFS image exceeds 16 TiB block limit".into())
+                    })?;
+                    let entry = &mut planned[entry_idx];
+                    let z_idx =
+                        build_legacy_z_index(entry.file_size, &cdata.extents, base_blkaddr);
+                    for chunk in &cdata.blocks {
+                        writer.write_all(chunk)?;
+                    }
+                    let pclusters = (cdata.total_block_bytes / BLOCK_SIZE_USIZE) as u32;
+                    cur_block += u64::from(pclusters);
+                    entry.raw_blkaddr = pclusters; // compressed_blocks
+                    entry.z_index_bytes = z_idx;
+                    pb.inc(entry.file_size);
+                    Ok(())
+                })();
+                if step.is_err() {
+                    write_result = step;
+                }
+            }
+            let _ = producer.join();
+        });
+        if let Some(err) = write_result.err() {
+            return Err(err);
+        }
+    }
+    let compress_elapsed = start.elapsed();
 
     let total_blocks = u32::try_from(cur_block)
         .map_err(|_| Error::InvalidFormat("EROFS total block count exceeds u32".into()))?;
@@ -539,6 +545,9 @@ fn repack_erofs_inner(
         preserved = preserved_entries,
         added = added_entries,
         removed = removed_entries,
+        scan_ms = scan_elapsed.as_millis() as u64,
+        plain_ms = write_plain_elapsed.saturating_sub(scan_elapsed).as_millis() as u64,
+        compress_ms = compress_elapsed.saturating_sub(write_plain_elapsed).as_millis() as u64,
         elapsed_ms = elapsed.as_millis() as u64,
         "repacked EROFS image (pure-rust)"
     );
@@ -561,8 +570,83 @@ struct CompressedExtent {
 }
 
 struct CompressedFileData {
-    blocks: Vec<[u8; BLOCK_SIZE_USIZE]>,
+    /// One or more contiguous 4 KiB-aligned pcluster buffers (avoids re-copying huge files).
+    blocks: Vec<Vec<u8>>,
+    total_block_bytes: usize,
     extents: Vec<CompressedExtent>,
+}
+
+/// Run `f` with a thread-local reusable `Lz4HcState` and scratch buffer (zero per-file/chunk alloc).
+fn with_thread_scratch<R>(
+    use_hc: bool,
+    hc_attempts: usize,
+    f: impl FnOnce(Option<&mut crate::lz4hc::Lz4HcState>, &mut [u8]) -> R,
+) -> R {
+    use std::cell::RefCell;
+    thread_local! {
+        static SCRATCH: RefCell<(Option<crate::lz4hc::Lz4HcState>, Vec<u8>)> =
+            const { RefCell::new((None, Vec::new())) };
+    }
+    SCRATCH.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if guard.1.len() < 32 * 1024 + 512 {
+            guard.1.resize(32 * 1024 + 512, 0);
+        }
+        if use_hc {
+            if guard.0.is_none() {
+                guard.0 = Some(crate::lz4hc::Lz4HcState::new(hc_attempts));
+            }
+            let (hc, tmp) = &mut *guard;
+            f(hc.as_mut(), tmp)
+        } else {
+            f(None, &mut guard.1)
+        }
+    })
+}
+
+/// Compress large files (`>= 2 MiB`) in parallel 1 MiB independent chunks via rayon
+/// so single giant APKs (100–550 MB) saturate all CPU cores instead of stalling on one thread.
+fn compress_file_vle_lz4_parallel(
+    data: &[u8],
+    use_hc: bool,
+    hc_attempts: usize,
+) -> CompressedFileData {
+    const CHUNK_BYTES: usize = 1024 * 1024;
+    let chunk_results: Vec<(usize, CompressedFileData)> = data
+        .par_chunks(CHUNK_BYTES)
+        .enumerate()
+        .map(|(chunk_idx, chunk)| {
+            let cdata = with_thread_scratch(use_hc, hc_attempts, |hc_state, tmp| {
+                compress_file_vle_lz4(chunk, hc_state, tmp)
+            });
+            (chunk_idx, cdata)
+        })
+        .collect();
+
+    let total_block_bytes: usize = chunk_results.iter().map(|(_, c)| c.total_block_bytes).sum();
+    let total_extents: usize = chunk_results.iter().map(|(_, c)| c.extents.len()).sum();
+    let mut blocks = Vec::with_capacity(chunk_results.len());
+    let mut extents = Vec::with_capacity(total_extents);
+    let mut blk_offset_base = 0u32;
+
+    for (chunk_idx, c) in chunk_results {
+        let la_base = (chunk_idx * CHUNK_BYTES) as u64;
+        for ext in c.extents {
+            extents.push(CompressedExtent {
+                la: la_base + ext.la,
+                blk_offset: blk_offset_base + ext.blk_offset,
+                compressed: ext.compressed,
+            });
+        }
+        blk_offset_base += (c.total_block_bytes / BLOCK_SIZE_USIZE) as u32;
+        blocks.extend(c.blocks);
+    }
+
+    CompressedFileData {
+        blocks,
+        total_block_bytes,
+        extents,
+    }
 }
 
 /// Compress a file into variable-length input extents packed into fixed 4 KiB LZ4 `lz4_0padding`
@@ -573,8 +657,8 @@ fn compress_file_vle_lz4(
     hc: Option<&mut crate::lz4hc::Lz4HcState>,
     tmp: &mut [u8],
 ) -> CompressedFileData {
-    let mut blocks = Vec::new();
-    let mut extents = Vec::new();
+    let mut blocks = Vec::with_capacity(data.len().div_ceil(BLOCK_SIZE_USIZE) * BLOCK_SIZE_USIZE);
+    let mut extents = Vec::with_capacity(data.len().div_ceil(BLOCK_SIZE_USIZE));
     let mut pos = 0usize;
     let total = data.len();
 
@@ -583,7 +667,7 @@ fn compress_file_vle_lz4(
         let mut indexed_up_to = 0usize;
         let pbuf = &mut tmp[..BLOCK_SIZE_USIZE];
         while pos < total {
-            let blk_offset = blocks.len() as u32;
+            let blk_offset = (blocks.len() / BLOCK_SIZE_USIZE) as u32;
             let (mut is_comp, mut consumed, clen) =
                 state.compress_pcluster(data, pos, &mut indexed_up_to, pbuf);
             // Linux 4.19 z_erofs_lz4_decompress checks `ret == outputsize` where `outputsize`
@@ -595,11 +679,12 @@ fn compress_file_vle_lz4(
                 is_comp = false;
                 consumed = (total - pos).min(BLOCK_SIZE_USIZE);
             }
-            let mut blk = [0u8; BLOCK_SIZE_USIZE];
+            let start = blocks.len();
+            blocks.resize(start + BLOCK_SIZE_USIZE, 0);
+            let blk = &mut blocks[start..start + BLOCK_SIZE_USIZE];
             if is_comp && clen <= BLOCK_SIZE_USIZE {
                 let pad = BLOCK_SIZE_USIZE - clen;
                 blk[pad..].copy_from_slice(&pbuf[..clen]);
-                blocks.push(blk);
                 extents.push(CompressedExtent {
                     la: pos as u64,
                     blk_offset,
@@ -607,7 +692,6 @@ fn compress_file_vle_lz4(
                 });
             } else {
                 blk[..consumed].copy_from_slice(&data[pos..pos + consumed]);
-                blocks.push(blk);
                 extents.push(CompressedExtent {
                     la: pos as u64,
                     blk_offset,
@@ -616,13 +700,17 @@ fn compress_file_vle_lz4(
             }
             pos += consumed;
         }
-        return CompressedFileData { blocks, extents };
+        return CompressedFileData {
+            total_block_bytes: blocks.len(),
+            blocks: vec![blocks],
+            extents,
+        };
     }
 
     while pos < total {
         let remain = total - pos;
         let first_try = remain.min(BLOCK_SIZE_USIZE);
-        let blk_offset = blocks.len() as u32;
+        let blk_offset = (blocks.len() / BLOCK_SIZE_USIZE) as u32;
 
         // Fast check: if 4 KiB doesn't shrink below 4 KiB, store as PLAIN immediately.
         let base_ok = lz4_flex::block::compress_into(&data[pos..pos + first_try], tmp)
@@ -630,9 +718,9 @@ fn compress_file_vle_lz4(
             .filter(|&n| n < BLOCK_SIZE_USIZE);
 
         let Some(base_clen) = base_ok else {
-            let mut blk = [0u8; BLOCK_SIZE_USIZE];
-            blk[..first_try].copy_from_slice(&data[pos..pos + first_try]);
-            blocks.push(blk);
+            let start = blocks.len();
+            blocks.resize(start + BLOCK_SIZE_USIZE, 0);
+            blocks[start..start + first_try].copy_from_slice(&data[pos..pos + first_try]);
             extents.push(CompressedExtent {
                 la: pos as u64,
                 blk_offset,
@@ -692,9 +780,9 @@ fn compress_file_vle_lz4(
         let page_end = (pos + best_in).div_ceil(BLOCK_SIZE_USIZE) * BLOCK_SIZE_USIZE;
         if pos + best_in == total && (pos + best_in) < page_end {
             let plain_len = (total - pos).min(BLOCK_SIZE_USIZE);
-            let mut blk = [0u8; BLOCK_SIZE_USIZE];
-            blk[..plain_len].copy_from_slice(&data[pos..pos + plain_len]);
-            blocks.push(blk);
+            let start = blocks.len();
+            blocks.resize(start + BLOCK_SIZE_USIZE, 0);
+            blocks[start..start + plain_len].copy_from_slice(&data[pos..pos + plain_len]);
             extents.push(CompressedExtent {
                 la: pos as u64,
                 blk_offset,
@@ -705,10 +793,10 @@ fn compress_file_vle_lz4(
         }
 
         // lz4_0padding: right-align compressed bytes inside the 4 KiB block with leading zeros.
-        let mut blk = [0u8; BLOCK_SIZE_USIZE];
+        let start = blocks.len();
+        blocks.resize(start + BLOCK_SIZE_USIZE, 0);
         let pad = BLOCK_SIZE_USIZE - best_clen;
-        blk[pad..].copy_from_slice(&best_bytes[..best_clen]);
-        blocks.push(blk);
+        blocks[start + pad..start + BLOCK_SIZE_USIZE].copy_from_slice(&best_bytes[..best_clen]);
         extents.push(CompressedExtent {
             la: pos as u64,
             blk_offset,
@@ -717,7 +805,11 @@ fn compress_file_vle_lz4(
         pos += best_in;
     }
 
-    CompressedFileData { blocks, extents }
+    CompressedFileData {
+        total_block_bytes: blocks.len(),
+        blocks: vec![blocks],
+        extents,
+    }
 }
 
 /// Build the 16-byte legacy prefix (8B align/pad + 8B `z_erofs_map_header`) + `n_lclusters * 8` VLE index.
