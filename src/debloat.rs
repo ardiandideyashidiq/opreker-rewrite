@@ -1056,12 +1056,17 @@ fn inode_data_extent(sb: &ErofsSuperblock, inode: &ParsedInode) -> Option<(u64, 
 fn owning_target_for_apk(apk_path: &str) -> (String, bool) {
     let parts: Vec<&str> = apk_path.trim_start_matches('/').split('/').collect();
     if parts.len() >= 3 {
-        // e.g. /app/Foo/Foo.apk -> /app/Foo
-        // e.g. /priv-app/Bar/split/Bar.apk -> /priv-app/Bar
-        for i in 0..parts.len() - 2 {
-            if matches!(parts[i], "app" | "priv-app" | "overlay" | "operator") {
-                return (format!("/{}", parts[..=i + 1].join("/")), true);
-            }
+        // Match the deepest app container so `/operator/app/Foo/Foo.apk` -> `/operator/app/Foo`,
+        // `/app/Foo/Foo.apk` -> `/app/Foo`, and `/priv-app/Bar/oat/arm64/x.apk` -> `/priv-app/Bar`.
+        if let Some(i) = (0..parts.len() - 2)
+            .rev()
+            .find(|&i| matches!(parts[i], "app" | "priv-app" | "overlay"))
+        {
+            return (format!("/{}", parts[..=i + 1].join("/")), true);
+        }
+        // Directly inside `/operator/app/Foo.apk` -> delete just the APK file, not `/operator/app/`.
+        if matches!(parts[parts.len() - 2], "app" | "priv-app" | "overlay") {
+            return (apk_path.to_string(), false);
         }
         // Fallback: immediate parent directory of the APK.
         return (format!("/{}", parts[..parts.len() - 1].join("/")), true);
@@ -1345,6 +1350,14 @@ mod tests {
         assert_eq!(
             owning_target_for_apk("/app/Standalone.apk"),
             ("/app/Standalone.apk".into(), false)
+        );
+        assert_eq!(
+            owning_target_for_apk("/operator/app/BloatApp/BloatApp.apk"),
+            ("/operator/app/BloatApp".into(), true)
+        );
+        assert_eq!(
+            owning_target_for_apk("/operator/app/Single.apk"),
+            ("/operator/app/Single.apk".into(), false)
         );
     }
 }
