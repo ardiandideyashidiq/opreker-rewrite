@@ -303,8 +303,21 @@ pub fn merge_partitions(
         }
     }
 
-    // Step 4: Persist merge.json tracker.
-    write_merge_tracker(&target_dir.join("merge.json"), &merged_info, opts.prop_strategy)?;
+    // Step 4: Persist merge tracker under <target_parent>/config/<target_name>/merge.json.
+    let target_name = target_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("target");
+    let merge_cfg_path = match target_dir.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
+            parent.join("config").join(target_name).join("merge.json")
+        }
+        _ => PathBuf::from("config").join(target_name).join("merge.json"),
+    };
+    if let Some(cfg_parent) = merge_cfg_path.parent() {
+        fs::create_dir_all(cfg_parent)?;
+    }
+    write_merge_tracker(&merge_cfg_path, &merged_info, opts.prop_strategy)?;
 
     let elapsed = start.elapsed();
     info!(

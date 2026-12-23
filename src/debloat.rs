@@ -112,10 +112,11 @@ impl DebloatConfig {
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("image");
-        let name = format!("{stem}.debloat.json");
         match image_path.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
-            _ => PathBuf::from(name),
+            Some(parent) if !parent.as_os_str().is_empty() => {
+                parent.join("config").join(stem).join("debloat.json")
+            }
+            _ => PathBuf::from("config").join(stem).join("debloat.json"),
         }
     }
 

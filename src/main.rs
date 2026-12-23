@@ -1510,7 +1510,7 @@ fn print_usage() {
          \n\
          Debloat options:\n\
            -o, --out <file.img>     Write to a different path (default: replace image in place)\n\
-           -c, --config <file.json> Tracker JSON path (default: <stem>.debloat.json)\n\
+           -c, --config <file.json> Tracker JSON path (default: config/<stem>/debloat.json)\n\
                --compact            Shrink physical image size after debloat (repacks without removed blocks)\n\
            -z, --compressor <expr>  Compressor for --compact (default: lz4hc,level=9; or none for pure-rust)\n\
                --punch-holes        Reclaim freed uncompressed blocks via fallocate (disables restore)\n\
@@ -1519,7 +1519,7 @@ fn print_usage() {
          \n\
          Restore options:\n\
            -o, --out <file.img>     Output image path (default: <stem>_restored.img)\n\
-           -c, --config <file.json> Tracker JSON path (default: <stem>.debloat.json)\n\
+           -c, --config <file.json> Tracker JSON path (default: config/<stem>/debloat.json)\n\
                --in-place           Restore directly in place (instant, < 5 ms)\n\
            -a, --app <app|path>     Restore only the named app(s) (repeatable; default: all)\n\
                --list               Show removed apps tracked in config without modifying\n\
