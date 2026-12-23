@@ -27,7 +27,19 @@ pub struct ExtractReport {
     pub copied_bytes: u64,
     pub filled_bytes: u64,
     pub sparse_bytes: u64,
+    pub skipped_empty: bool,
     pub elapsed: Duration,
+}
+
+/// Returns `true` if every span backing `partition` is zero/`DONT_CARE` (no real data).
+pub fn is_partition_all_holes(map: &ImageMap, partition: &LpPartition) -> Result<bool> {
+    if partition.size_bytes == 0 {
+        return Ok(true);
+    }
+    let spans = resolve_partition_spans(map, partition)?;
+    Ok(spans
+        .iter()
+        .all(|s| matches!(s, MappedSpan::Zero { .. })))
 }
 
 /// Resolve all LP extents of `partition` into backing [`MappedSpan`] operations.
@@ -211,6 +223,7 @@ fn extract_one(
         copied_bytes,
         filled_bytes,
         sparse_bytes,
+        skipped_empty: false,
         elapsed,
     })
 }

@@ -100,6 +100,32 @@ pub fn is_erofs_image(path: &Path) -> bool {
     u32::from_le_bytes(magic) == EROFS_SUPER_MAGIC
 }
 
+/// Returns `true` if the image has no data in its header/superblock (all-zero placeholder/hole).
+/// Returns `false` for Android sparse images (magic `0xED26FF3A` at offset 0).
+pub fn is_empty_or_zero_image(path: &Path) -> bool {
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if meta.len() == 0 {
+        return true;
+    }
+    let mut head_magic = [0u8; 4];
+    if file.read_exact_at(&mut head_magic, 0).is_ok()
+        && u32::from_le_bytes(head_magic) == crate::sparse::SPARSE_MAGIC
+    {
+        return false;
+    }
+    // Fast check: superblock region at 1024..1152 is all zeros.
+    let mut sb = [0u8; 128];
+    if file.read_exact_at(&mut sb, EROFS_SUPER_OFFSET).is_err() {
+        return false;
+    }
+    sb.iter().all(|&b| b == 0)
+}
+
 /// Infer an Android mount point (e.g. `product_a.img` -> `/product`).
 pub fn infer_mount_point(image_path: &Path) -> String {
     let stem = image_path

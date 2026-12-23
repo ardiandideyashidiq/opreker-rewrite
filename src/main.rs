@@ -9,9 +9,9 @@ use opreker::debloat::{
     DebloatConfig, apply_surgical_debloat, apply_surgical_restore, scan_app_targets,
     select_targets_interactive,
 };
-use opreker::erofs::{dump_erofs_path, is_erofs_image, unpack_erofs};
+use opreker::erofs::{dump_erofs_path, is_empty_or_zero_image, is_erofs_image, unpack_erofs};
 use opreker::erofs_writer::repack_erofs_pure;
-use opreker::extract::extract_partitions;
+use opreker::extract::{extract_partitions, is_partition_all_holes};
 use opreker::lp::{LpMetadata, LpPartition};
 use opreker::prop::{
     apply_prop_edits, edit_interactive, find_prop_lines, get_prop_value, read_prop_content,
@@ -123,6 +123,17 @@ fn run() -> Result<()> {
 fn cmd_unpack(cfg: UnpackArgs) -> Result<()> {
     if cfg.target.is_dir() {
         return cmd_unpack_dir(&cfg);
+    }
+    if is_empty_or_zero_image(&cfg.target) {
+        tracing::warn!(
+            image = %cfg.target.display(),
+            "skipping empty/all-zero partition image"
+        );
+        println!(
+            "Skipping empty/all-zero image: {}",
+            cfg.target.display()
+        );
+        return Ok(());
     }
     if is_erofs_image(&cfg.target) {
         return cmd_unpack_erofs(&cfg);
@@ -244,11 +255,19 @@ fn cmd_unpack_super(cfg: UnpackArgs) -> Result<()> {
         }
     }
 
+    let mut skipped_empty = Vec::new();
     let selected: Vec<&LpPartition> = meta
         .partitions
         .iter()
         .filter(|p| {
             if !filter.is_empty() && !filter.contains(p.name.as_str()) {
+                return false;
+            }
+            let all_holes = is_partition_all_holes(&map, p).unwrap_or(false);
+            if !cfg.include_empty && all_holes && filter.is_empty() {
+                if p.size_bytes > 0 {
+                    skipped_empty.push((p.name.as_str(), p.size_bytes));
+                }
                 return false;
             }
             cfg.include_empty || p.size_bytes > 0 || !filter.is_empty()
@@ -266,14 +285,31 @@ fn cmd_unpack_super(cfg: UnpackArgs) -> Result<()> {
 
     if cfg.list_only {
         for part in &meta.partitions {
+            let empty_tag = if part.size_bytes > 0
+                && is_partition_all_holes(&map, part).unwrap_or(false)
+            {
+                "  [all-zero/placeholder]"
+            } else {
+                ""
+            };
             println!(
-                "  {:<20} {:>10.2} MiB  ({} extents)",
+                "  {:<20} {:>10.2} MiB  ({} extents){empty_tag}",
                 part.name,
                 mib(part.size_bytes),
                 part.extents.len()
             );
         }
         return Ok(());
+    }
+
+    if !skipped_empty.is_empty() {
+        tracing::info!(
+            count = skipped_empty.len(),
+            "skipped all-zero/DONT_CARE placeholder partitions (use --include-empty to write them)"
+        );
+        for (name, sz) in &skipped_empty {
+            println!("  {name:<20} {:>10.2} MiB  (skipped: all-zero/DONT_CARE)", mib(*sz));
+        }
     }
 
     let out_dir = cfg.out_dir.unwrap_or_else(|| default_out_dir(&cfg.target));
@@ -499,6 +535,17 @@ fn parse_repack_args(args: &[String]) -> Result<RepackArgs> {
 }
 
 fn cmd_debloat(cfg: DebloatArgs) -> Result<()> {
+    if is_empty_or_zero_image(&cfg.image_path) {
+        tracing::warn!(
+            image = %cfg.image_path.display(),
+            "skipping empty/all-zero partition image"
+        );
+        println!(
+            "Skipping empty/all-zero partition: {} (no EROFS filesystem)",
+            cfg.image_path.display()
+        );
+        return Ok(());
+    }
     let scan_start = Instant::now();
     let (_sb, targets) = scan_app_targets(&cfg.image_path)?;
     let scan_elapsed = scan_start.elapsed();
@@ -610,6 +657,17 @@ fn cmd_debloat(cfg: DebloatArgs) -> Result<()> {
 }
 
 fn cmd_dump(cfg: DumpArgs) -> Result<()> {
+    if is_empty_or_zero_image(&cfg.image_path) {
+        tracing::warn!(
+            image = %cfg.image_path.display(),
+            "skipping empty/all-zero partition image"
+        );
+        println!(
+            "Skipping empty/all-zero partition: {} (no EROFS filesystem)",
+            cfg.image_path.display()
+        );
+        return Ok(());
+    }
     let start = Instant::now();
     let img_stem = cfg
         .image_path
@@ -880,6 +938,17 @@ fn parse_restore_args(args: &[String]) -> Result<RestoreArgs> {
 }
 
 fn cmd_prop(cfg: PropArgs) -> Result<()> {
+    if is_empty_or_zero_image(&cfg.image_path) {
+        tracing::warn!(
+            image = %cfg.image_path.display(),
+            "skipping empty/all-zero partition image"
+        );
+        println!(
+            "Skipping empty/all-zero partition: {} (no EROFS filesystem)",
+            cfg.image_path.display()
+        );
+        return Ok(());
+    }
     let scan_start = Instant::now();
     let (_sb, props) = scan_prop_files(&cfg.image_path)?;
     let scan_ms = scan_start.elapsed().as_secs_f64() * 1000.0;
