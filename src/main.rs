@@ -599,6 +599,11 @@ fn parse_repack_args(args: &[String]) -> Result<RepackArgs> {
                     .ok_or_else(|| Error::InvalidFormat("missing value for --compressor".into()))?;
                 compressor = Some(val.clone());
             }
+            "--compact" => {
+                if compressor.is_none() {
+                    compressor = Some("lz4hc,level=9".into());
+                }
+            }
             "--no-auto-selinux" => auto_selinux = false,
             flag if flag.starts_with('-') => {
                 return Err(Error::InvalidFormat(format!("unknown flag: {flag}")));
@@ -2314,6 +2319,7 @@ fn print_usage() {
          Repack options:\n\
            -o, --out <file.img>     Output EROFS image path\n\
            -z, --compressor <expr>  Default: pure-rust uncompressed; pass e.g. lz4hc,level=9 to use mkfs.erofs\n\
+               --compact            Shorthand for -z lz4hc,level=9 (shrink to actual compressed size)\n\
            -j, --jobs <n>           Worker threads when using mkfs.erofs (default: auto)\n\
                --no-auto-selinux    Skip auto SELinux labeling on newly added files\n\
          \n\
