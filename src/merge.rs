@@ -60,17 +60,16 @@ pub struct MergeReport {
     pub elapsed: Duration,
 }
 
-/// Find EROFS partition images in `src_path` matching mount dirs under `target_dir/rootfs/`.
+/// Find EROFS partition images in `src_path` matching mount dirs under `rootfs_dir`.
 pub fn discover_merge_candidates(
-    target_dir: &Path,
+    rootfs_dir: &Path,
     src_path: &Path,
     filter: &[String],
 ) -> Result<Vec<(String, PathBuf)>> {
-    let rootfs_dir = target_dir.join("rootfs");
     if !rootfs_dir.is_dir() {
         return Err(Error::InvalidFormat(format!(
-            "missing rootfs/ in {}",
-            target_dir.display()
+            "missing rootfs directory at {}",
+            rootfs_dir.display()
         )));
     }
 
@@ -119,33 +118,33 @@ pub fn discover_merge_candidates(
     Ok(matched)
 }
 
-/// Merge matched EROFS partitions directly into an unpacked `target_dir` (`rootfs/` + `meta.json`)
-/// and add `import /<mount_name>/etc/build.prop` lines to `rootfs/system/build.prop`.
+/// Merge matched EROFS partitions directly into `rootfs_dir` + `meta_path`,
+/// write `merge_cfg_path`, and add `import /<mount_name>/etc/build.prop` lines.
 pub fn merge_partitions(
-    target_dir: &Path,
+    rootfs_dir: &Path,
+    meta_path: &Path,
+    merge_cfg_path: &Path,
     src_path: &Path,
     opts: &MergeOptions,
 ) -> Result<MergeReport> {
     let start = Instant::now();
-    let meta_path = target_dir.join("meta.json");
-    let rootfs_dir = target_dir.join("rootfs");
     if !meta_path.is_file() {
         return Err(Error::InvalidFormat(format!(
-            "missing meta.json in {}",
-            target_dir.display()
+            "missing meta.json at {}",
+            meta_path.display()
         )));
     }
 
-    let candidates = discover_merge_candidates(target_dir, src_path, &opts.partitions)?;
+    let candidates = discover_merge_candidates(rootfs_dir, src_path, &opts.partitions)?;
     if candidates.is_empty() {
         return Err(Error::InvalidFormat(format!(
             "no matching EROFS partition images found in {} for {}",
             src_path.display(),
-            target_dir.display()
+            rootfs_dir.display()
         )));
     }
 
-    let build_prop_path = find_target_build_prop(&rootfs_dir);
+    let build_prop_path = find_target_build_prop(rootfs_dir);
 
     if opts.dry_run {
         let mut merged = Vec::with_capacity(candidates.len());
@@ -180,7 +179,7 @@ pub fn merge_partitions(
         }
 
         return Ok(MergeReport {
-            target_dir: target_dir.to_path_buf(),
+            target_dir: rootfs_dir.to_path_buf(),
             build_prop_path,
             merged,
             dry_run: true,
@@ -188,7 +187,7 @@ pub fn merge_partitions(
         });
     }
 
-    // Step 1: Parallel direct extract into target_dir/rootfs/<mount_name>/ + pure-Rust metadata scan.
+    // Step 1: Parallel direct extract into rootfs_dir/<mount_name>/ + pure-Rust metadata scan.
     let mp = MultiProgress::new();
     let bars: Vec<ProgressBar> = candidates
         .iter()
@@ -203,7 +202,7 @@ pub fn merge_partitions(
     let chunk_size = candidates.len().div_ceil(jobs);
     let indexed: Vec<(&(String, PathBuf), &ProgressBar)> =
         candidates.iter().zip(bars.iter()).collect();
-    let rootfs_ref = rootfs_dir.as_path();
+    let rootfs_ref = rootfs_dir;
 
     let mut extracted_results = Vec::with_capacity(candidates.len());
     std::thread::scope(|scope| -> Result<()> {
@@ -253,7 +252,7 @@ pub fn merge_partitions(
     extracted_results.sort_by(|a, b| a.0.cmp(&b.0));
 
     // Step 2: Merge all scanned EROFS metadata into target meta.json.
-    let mut target_meta = ImageMeta::from_json_file(&meta_path)?;
+    let mut target_meta = ImageMeta::from_json_file(meta_path)?;
     let mut merged_info = Vec::with_capacity(extracted_results.len());
     let mut prop_mounts = Vec::new();
 
@@ -284,7 +283,7 @@ pub fn merge_partitions(
         });
     }
 
-    fs::write(&meta_path, target_meta.to_json().to_pretty_string())?;
+    fs::write(meta_path, target_meta.to_json().to_pretty_string())?;
 
     // Step 3: Add idempotent `import /<mount_name>/etc/build.prop` lines to target build.prop.
     if let Some(ref bp_path) = build_prop_path
@@ -303,32 +302,24 @@ pub fn merge_partitions(
         }
     }
 
-    // Step 4: Persist merge tracker under <target_parent>/config/<target_name>/merge.json.
-    let target_name = target_dir
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("target");
-    let merge_cfg_path = match target_dir.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => {
-            parent.join("config").join(target_name).join("merge.json")
-        }
-        _ => PathBuf::from("config").join(target_name).join("merge.json"),
-    };
-    if let Some(cfg_parent) = merge_cfg_path.parent() {
+    // Step 4: Persist merge tracker under config/<target_name>/merge.json.
+    if let Some(cfg_parent) = merge_cfg_path.parent()
+        && !cfg_parent.as_os_str().is_empty()
+    {
         fs::create_dir_all(cfg_parent)?;
     }
-    write_merge_tracker(&merge_cfg_path, &merged_info, opts.prop_strategy)?;
+    write_merge_tracker(merge_cfg_path, &merged_info, opts.prop_strategy)?;
 
     let elapsed = start.elapsed();
     info!(
-        target = %target_dir.display(),
+        target = %rootfs_dir.display(),
         partitions = merged_info.len(),
         elapsed_ms = elapsed.as_millis() as u64,
         "merged partitions"
     );
 
     Ok(MergeReport {
-        target_dir: target_dir.to_path_buf(),
+        target_dir: rootfs_dir.to_path_buf(),
         build_prop_path,
         merged: merged_info,
         dry_run: false,

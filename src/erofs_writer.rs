@@ -60,25 +60,27 @@ struct PlannedEntry {
     dir_blocks: Vec<[u8; BLOCK_SIZE_USIZE]>,
 }
 
-/// Write an EROFS image purely in Rust from `<src_dir>/rootfs` + `<src_dir>/meta.json`.
-pub fn repack_erofs_pure(src_dir: &Path, opts: &RepackOptions) -> Result<RepackReport> {
+/// Write an EROFS image purely in Rust from `rootfs_dir` + `meta_path`.
+pub fn repack_erofs_pure(
+    rootfs_dir: &Path,
+    meta_path: &Path,
+    opts: &RepackOptions,
+) -> Result<RepackReport> {
     let start = Instant::now();
-    let meta_path = src_dir.join("meta.json");
-    let rootfs_dir = src_dir.join("rootfs");
     if !meta_path.is_file() {
         return Err(Error::InvalidFormat(format!(
-            "missing meta.json in {}",
-            src_dir.display()
+            "missing meta.json at {}",
+            meta_path.display()
         )));
     }
     if !rootfs_dir.is_dir() {
         return Err(Error::InvalidFormat(format!(
-            "missing rootfs/ directory in {}",
-            src_dir.display()
+            "missing rootfs directory at {}",
+            rootfs_dir.display()
         )));
     }
 
-    let meta = ImageMeta::from_json_file(&meta_path)?;
+    let meta = ImageMeta::from_json_file(meta_path)?;
     if let Some(parent) = opts.out_path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -87,7 +89,7 @@ pub fn repack_erofs_pure(src_dir: &Path, opts: &RepackOptions) -> Result<RepackR
 
     let scan_pb = spinner("scanning rootfs and planning EROFS layout");
     let mut disk_entries = Vec::new();
-    collect_rootfs_entries(&rootfs_dir, Path::new(""), &mut disk_entries)?;
+    collect_rootfs_entries(rootfs_dir, Path::new(""), &mut disk_entries)?;
     disk_entries.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut planned = Vec::with_capacity(disk_entries.len() + 1);
@@ -100,7 +102,7 @@ pub fn repack_erofs_pure(src_dir: &Path, opts: &RepackOptions) -> Result<RepackR
     // Root directory MUST be first so its nid is 0 (always fits u16 root_nid).
     seen_paths.insert("/".to_string());
     let (root_meta, root_existed) =
-        resolve_entry_meta(&meta, "/", "dir", &rootfs_dir, opts.auto_selinux);
+        resolve_entry_meta(&meta, "/", "dir", rootfs_dir, opts.auto_selinux);
     if root_existed {
         preserved_entries += 1;
     } else {
@@ -111,7 +113,7 @@ pub fn repack_erofs_pure(src_dir: &Path, opts: &RepackOptions) -> Result<RepackR
         logical_path: "/".into(),
         parent_path: "/".into(),
         name: String::new(),
-        full_path: rootfs_dir.clone(),
+        full_path: rootfs_dir.to_path_buf(),
         kind: "dir".into(),
         use_extended_inode: needs_extended_inode(0, &root_meta, meta.superblock.build_time),
         inode_size: 32,

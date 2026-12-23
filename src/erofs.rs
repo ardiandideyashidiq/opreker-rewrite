@@ -149,8 +149,12 @@ pub fn scan_erofs_meta(image_path: &Path) -> Result<(ErofsSuperblock, BTreeMap<S
     Ok((sb, entries))
 }
 
-/// Unpack an EROFS image into `<out_dir>/rootfs/` and write `<out_dir>/meta.json`.
-pub fn unpack_erofs(image_path: &Path, out_dir: &Path) -> Result<ErofsUnpackReport> {
+/// Unpack an EROFS image directly into `rootfs_dir` and write metadata to `meta_path`.
+pub fn unpack_erofs(
+    image_path: &Path,
+    rootfs_dir: &Path,
+    meta_path: &Path,
+) -> Result<ErofsUnpackReport> {
     let start = Instant::now();
     let file = File::open(image_path)?;
     let sb = read_superblock(&file)?;
@@ -180,11 +184,10 @@ pub fn unpack_erofs(image_path: &Path, out_dir: &Path) -> Result<ErofsUnpackRepo
         entries,
     };
 
-    let rootfs_dir = out_dir.join("rootfs");
     if rootfs_dir.exists() {
-        fs::remove_dir_all(&rootfs_dir)?;
+        fs::remove_dir_all(rootfs_dir)?;
     }
-    fs::create_dir_all(&rootfs_dir)?;
+    fs::create_dir_all(rootfs_dir)?;
 
     pb.set_message(format!(
         "extracting {} entries from {}",
@@ -210,8 +213,12 @@ pub fn unpack_erofs(image_path: &Path, out_dir: &Path) -> Result<ErofsUnpackRepo
         )));
     }
 
-    let meta_path = out_dir.join("meta.json");
-    fs::write(&meta_path, meta.to_json().to_pretty_string())?;
+    if let Some(parent) = meta_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(meta_path, meta.to_json().to_pretty_string())?;
     pb.finish_and_clear();
     let elapsed = start.elapsed();
     info!(
@@ -224,7 +231,7 @@ pub fn unpack_erofs(image_path: &Path, out_dir: &Path) -> Result<ErofsUnpackRepo
 
     Ok(ErofsUnpackReport {
         image_path: image_path.to_path_buf(),
-        out_dir: out_dir.to_path_buf(),
+        out_dir: rootfs_dir.to_path_buf(),
         entry_count: meta.entries.len(),
         mount_point,
         elapsed,

@@ -193,8 +193,9 @@ fn cmd_unpack_dir(cfg: &UnpackArgs) -> Result<()> {
                 let mut local = Vec::with_capacity(slice.len());
                 for img in slice {
                     let stem = img.file_stem().and_then(|s| s.to_str()).unwrap_or("out");
-                    let out_dir = base_out.join(stem);
-                    local.push(unpack_erofs(img, &out_dir)?);
+                    let rootfs_dir = base_out.join("extracted").join(stem);
+                    let meta_path = base_out.join("config").join(stem).join("meta.json");
+                    local.push(unpack_erofs(img, &rootfs_dir, &meta_path)?);
                 }
                 Ok(local)
             }));
@@ -228,26 +229,31 @@ fn cmd_unpack_dir(cfg: &UnpackArgs) -> Result<()> {
 }
 
 fn cmd_unpack_erofs(cfg: &UnpackArgs) -> Result<()> {
-    let out_dir = cfg.out_dir.clone().unwrap_or_else(|| {
-        let stem = cfg
-            .target
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("unpacked_erofs");
-        match cfg.target.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => parent.join(stem),
-            _ => PathBuf::from(stem),
-        }
-    });
+    let stem = cfg
+        .target
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("unpacked_erofs");
+    let workspace = cfg
+        .target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let rootfs_dir = cfg
+        .out_dir
+        .clone()
+        .unwrap_or_else(|| workspace.join("extracted").join(stem));
+    let meta_path = workspace.join("config").join(stem).join("meta.json");
 
-    let report = unpack_erofs(&cfg.target, &out_dir)?;
+    let report = unpack_erofs(&cfg.target, &rootfs_dir, &meta_path)?;
     println!(
-        "Unpacked {} ({} entries, mount_point={}) in {:.3}s -> {} (meta.json + rootfs/)",
+        "Unpacked {} ({} entries, mount_point={}) in {:.3}s -> {} (meta: {})",
         report.image_path.display(),
         report.entry_count,
         report.mount_point,
         report.elapsed.as_secs_f64(),
-        report.out_dir.display()
+        report.out_dir.display(),
+        meta_path.display()
     );
     Ok(())
 }
@@ -362,18 +368,10 @@ fn cmd_unpack_super(cfg: UnpackArgs) -> Result<()> {
 }
 
 fn cmd_repack(cfg: RepackArgs) -> Result<()> {
-    let out_path = cfg.out_path.unwrap_or_else(|| {
-        let name = cfg
-            .src_dir
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("repacked");
-        let file_name = format!("{name}.img");
-        match cfg.src_dir.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => parent.join(file_name),
-            _ => PathBuf::from(file_name),
-        }
-    });
+    let (rootfs_dir, meta_path, workspace, name) = resolve_extracted_paths(&cfg.src_dir);
+    let out_path = cfg
+        .out_path
+        .unwrap_or_else(|| workspace.join(format!("{name}.img")));
 
     let opts = RepackOptions {
         out_path,
@@ -385,9 +383,9 @@ fn cmd_repack(cfg: RepackArgs) -> Result<()> {
     let use_external = matches!(cfg.compressor.as_deref(), Some(c) if c != "none" && c != "pure");
     let mode_label = if use_external { "mkfs.erofs" } else { "pure-rust" };
     let report = if use_external {
-        repack_erofs(&cfg.src_dir, &opts)?
+        repack_erofs(&rootfs_dir, &meta_path, &opts)?
     } else {
-        repack_erofs_pure(&cfg.src_dir, &opts)?
+        repack_erofs_pure(&rootfs_dir, &meta_path, &opts)?
     };
     println!(
         "Repacked ({mode_label}) {} ({:.2} MiB) in {:.3}s  [preserved={}, added={}, removed={}]",
@@ -692,7 +690,9 @@ fn cmd_debloat(cfg: DebloatArgs) -> Result<()> {
         };
 
         let compact_res = (|| -> Result<u64> {
-            unpack_erofs(src_for_compact, &tmp_dir)?;
+            let tmp_meta = tmp_dir.join("meta.json");
+            let tmp_rootfs = tmp_dir.join("rootfs");
+            unpack_erofs(src_for_compact, &tmp_rootfs, &tmp_meta)?;
             let comp = cfg
                 .compressor
                 .clone()
@@ -704,9 +704,9 @@ fn cmd_debloat(cfg: DebloatArgs) -> Result<()> {
                 auto_selinux: true,
             };
             if comp == "none" || comp == "pure" {
-                repack_erofs_pure(&tmp_dir, &opts)?;
+                repack_erofs_pure(&tmp_rootfs, &tmp_meta, &opts)?;
             } else {
-                repack_erofs(&tmp_dir, &opts)?;
+                repack_erofs(&tmp_rootfs, &tmp_meta, &opts)?;
             }
             fs::rename(&tmp_img, &target_out)?;
             Ok(fs::metadata(&target_out)?.len())
@@ -910,7 +910,6 @@ fn parse_debloat_args(args: &[String]) -> Result<DebloatArgs> {
                     .ok_or_else(|| Error::InvalidFormat("missing value for --compressor".into()))?;
                 compressor = Some(val.clone());
             }
-            "--in-place" => {} // now the default
             "--punch-holes" => punch_holes = true,
             "--compact" => compact = true,
             "--list" => list_only = true,
@@ -979,7 +978,6 @@ fn parse_restore_args(args: &[String]) -> Result<RestoreArgs> {
                     .ok_or_else(|| Error::InvalidFormat("missing value for --app".into()))?;
                 apps.push(val.clone());
             }
-            "--in-place" => {} // now the default
             "--list" => list_only = true,
             "--all" => apps.clear(),
             flag if flag.starts_with('-') => {
@@ -1206,7 +1204,6 @@ fn parse_prop_args(args: &[String]) -> Result<PropArgs> {
                     .ok_or_else(|| Error::InvalidFormat("missing value for --remove".into()))?;
                 removes.push(val.clone());
             }
-            "--in-place" => {} // now the default
             "--list" => list_only = true,
             "--dump" => dump = true,
             "-i" | "--edit" => interactive = true,
@@ -1245,37 +1242,44 @@ fn parse_prop_args(args: &[String]) -> Result<PropArgs> {
 
 fn cmd_merge(cfg: MergeArgs) -> Result<()> {
     let target_is_img = cfg.target.is_file() && is_erofs_image(&cfg.target);
-    let target_dir = if target_is_img {
+    let (rootfs_dir, meta_path, workspace, name) = if target_is_img {
         let stem = cfg
             .target
             .file_stem()
             .and_then(|s| s.to_str())
-            .unwrap_or("system");
-        let dir = match cfg.target.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p.join(stem),
-            _ => PathBuf::from(stem),
-        };
-        if !dir.join("meta.json").is_file() || !dir.join("rootfs").is_dir() {
-            let unpack_report = unpack_erofs(&cfg.target, &dir)?;
+            .unwrap_or("system")
+            .to_string();
+        let ws = cfg
+            .target
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        let rdir = ws.join("extracted").join(&stem);
+        let mpath = ws.join("config").join(&stem).join("meta.json");
+        if !mpath.is_file() || !rdir.is_dir() {
+            let unpack_report = unpack_erofs(&cfg.target, &rdir, &mpath)?;
             println!(
-                "Unpacked target {} ({} entries) in {:.3}s -> {}",
+                "Unpacked target {} ({} entries) in {:.3}s -> {} (meta: {})",
                 unpack_report.image_path.display(),
                 unpack_report.entry_count,
                 unpack_report.elapsed.as_secs_f64(),
-                unpack_report.out_dir.display()
+                unpack_report.out_dir.display(),
+                mpath.display()
             );
         }
-        dir
+        (rdir, mpath, ws, stem)
     } else {
-        cfg.target.clone()
+        resolve_extracted_paths(&cfg.target)
     };
+    let merge_cfg_path = workspace.join("config").join(&name).join("merge.json");
 
     let opts = MergeOptions {
         partitions: cfg.partitions,
         dry_run: cfg.dry_run,
         prop_strategy: cfg.prop_strategy,
     };
-    let report = merge_partitions(&target_dir, &cfg.src, &opts)?;
+    let report = merge_partitions(&rootfs_dir, &meta_path, &merge_cfg_path, &cfg.src, &opts)?;
 
     let action = if report.dry_run {
         "Would merge"
@@ -1303,17 +1307,9 @@ fn cmd_merge(cfg: MergeArgs) -> Result<()> {
     }
 
     if cfg.repack && !cfg.dry_run {
-        let out_path = cfg.out_img.unwrap_or_else(|| {
-            let name = target_dir
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("merged");
-            let fname = format!("{name}.img");
-            match target_dir.parent() {
-                Some(p) if !p.as_os_str().is_empty() => p.join(fname),
-                _ => PathBuf::from(fname),
-            }
-        });
+        let out_path = cfg
+            .out_img
+            .unwrap_or_else(|| workspace.join(format!("{name}.img")));
         let use_external =
             matches!(cfg.compressor.as_deref(), Some(c) if c != "none" && c != "pure");
         let repack_opts = RepackOptions {
@@ -1323,9 +1319,9 @@ fn cmd_merge(cfg: MergeArgs) -> Result<()> {
             auto_selinux: true,
         };
         let repack_report = if use_external {
-            repack_erofs(&target_dir, &repack_opts)?
+            repack_erofs(&rootfs_dir, &meta_path, &repack_opts)?
         } else {
-            repack_erofs_pure(&target_dir, &repack_opts)?
+            repack_erofs_pure(&rootfs_dir, &meta_path, &repack_opts)?
         };
         let mode_label = if use_external {
             "mkfs.erofs"
@@ -1344,6 +1340,30 @@ fn cmd_merge(cfg: MergeArgs) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Resolve `<workspace>/extracted/<stem>` + `<workspace>/config/<stem>/meta.json` from a directory path.
+fn resolve_extracted_paths(dir: &Path) -> (PathBuf, PathBuf, PathBuf, String) {
+    let name = dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("partition")
+        .to_string();
+    let parent = dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let workspace = if parent.file_name().and_then(|s| s.to_str()) == Some("extracted") {
+        parent
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf()
+    } else {
+        parent.to_path_buf()
+    };
+    let meta_path = workspace.join("config").join(&name).join("meta.json");
+    (dir.to_path_buf(), meta_path, workspace, name)
 }
 
 fn parse_merge_args(args: &[String]) -> Result<MergeArgs> {

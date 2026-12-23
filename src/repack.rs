@@ -53,26 +53,27 @@ pub(crate) struct ResolvedEntry {
     pub(crate) xattrs: BTreeMap<String, String>,
 }
 
-/// Repack an unpacked EROFS directory (`<src_dir>/rootfs` + `<src_dir>/meta.json`)
-/// into a new EROFS image.
-pub fn repack_erofs(src_dir: &Path, opts: &RepackOptions) -> Result<RepackReport> {
+/// Repack an unpacked EROFS directory (`rootfs_dir` + `meta_path`) into a new EROFS image.
+pub fn repack_erofs(
+    rootfs_dir: &Path,
+    meta_path: &Path,
+    opts: &RepackOptions,
+) -> Result<RepackReport> {
     let start = Instant::now();
-    let meta_path = src_dir.join("meta.json");
-    let rootfs_dir = src_dir.join("rootfs");
     if !meta_path.is_file() {
         return Err(Error::InvalidFormat(format!(
-            "missing meta.json in {}",
-            src_dir.display()
+            "missing meta.json at {}",
+            meta_path.display()
         )));
     }
     if !rootfs_dir.is_dir() {
         return Err(Error::InvalidFormat(format!(
-            "missing rootfs/ directory in {}",
-            src_dir.display()
+            "missing rootfs directory at {}",
+            rootfs_dir.display()
         )));
     }
 
-    let meta = ImageMeta::from_json_file(&meta_path)?;
+    let meta = ImageMeta::from_json_file(meta_path)?;
     if let Some(parent) = opts.out_path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -116,7 +117,7 @@ pub fn repack_erofs(src_dir: &Path, opts: &RepackOptions) -> Result<RepackReport
         .ok_or_else(|| Error::InvalidFormat("failed to open stdin pipe to mkfs.erofs".into()))?;
 
     let mut disk_entries = Vec::new();
-    collect_rootfs_entries(&rootfs_dir, Path::new(""), &mut disk_entries)?;
+    collect_rootfs_entries(rootfs_dir, Path::new(""), &mut disk_entries)?;
     disk_entries.sort_by(|a, b| a.0.cmp(&b.0));
 
     let total_file_bytes: u64 = disk_entries
@@ -141,7 +142,7 @@ pub fn repack_erofs(src_dir: &Path, opts: &RepackOptions) -> Result<RepackReport
     // Emit root directory first so mkfs.erofs preserves root uid/gid/mode/selinux.
     seen_paths.insert("/".to_string());
     let (root_meta, root_existed) =
-        resolve_entry_meta(&meta, "/", "dir", &rootfs_dir, opts.auto_selinux);
+        resolve_entry_meta(&meta, "/", "dir", rootfs_dir, opts.auto_selinux);
     if root_existed {
         preserved_entries += 1;
     } else {
