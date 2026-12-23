@@ -11,8 +11,8 @@ use opreker::adb::{
     restart_framework, run_device_audit, unmount_file,
 };
 use opreker::debloat::{
-    DebloatConfig, apply_surgical_debloat, apply_surgical_restore, scan_app_targets,
-    select_targets_interactive,
+    DebloatConfig, apply_extracted_debloat, apply_surgical_debloat, apply_surgical_restore,
+    matches_target_query, scan_app_targets, scan_extracted_targets, select_targets_interactive,
 };
 use opreker::diag::{
     archive_fix, grep_ascii_strings, patch_cil_mlstrustedobject, run_brightness_test, run_fp_test,
@@ -628,6 +628,9 @@ fn parse_repack_args(args: &[String]) -> Result<RepackArgs> {
 }
 
 fn cmd_debloat(cfg: DebloatArgs) -> Result<()> {
+    if cfg.image_path.is_dir() {
+        return cmd_debloat_extracted(&cfg);
+    }
     if is_empty_or_zero_image(&cfg.image_path) {
         tracing::warn!(
             image = %cfg.image_path.display(),
@@ -806,6 +809,85 @@ fn cmd_debloat(cfg: DebloatArgs) -> Result<()> {
             mib(after_bytes),
             mib(saved)
         );
+    }
+    Ok(())
+}
+
+fn cmd_debloat_extracted(cfg: &DebloatArgs) -> Result<()> {
+    let scan_start = Instant::now();
+    let (workspace, targets) = scan_extracted_targets(&cfg.image_path)?;
+    let scan_elapsed = scan_start.elapsed();
+
+    if cfg.list_only {
+        println!(
+            "{} ({} APKs/apps scanned in {:.3}s, sorted by size)",
+            cfg.image_path.display(),
+            targets.len(),
+            scan_elapsed.as_secs_f64()
+        );
+        for t in &targets {
+            let label = if !t.app_label.is_empty() && !t.package_name.is_empty() {
+                format!("{} ({})", t.app_label, t.package_name)
+            } else if !t.package_name.is_empty() {
+                t.package_name.clone()
+            } else {
+                t.entry_name.clone()
+            };
+            println!(
+                "  {:>7.2} MiB  [{}]  {}  {}{}",
+                mib(t.logical_bytes),
+                t.partition,
+                label,
+                t.path,
+                if t.is_dir { "/" } else { "" }
+            );
+        }
+        return Ok(());
+    }
+
+    let selected_indices = if !cfg.remove.is_empty() {
+        let mut chosen = Vec::new();
+        for wanted in &cfg.remove {
+            let matches: Vec<usize> = targets
+                .iter()
+                .enumerate()
+                .filter_map(|(i, t)| matches_target_query(t, wanted).then_some(i))
+                .collect();
+            if matches.is_empty() {
+                return Err(Error::PartitionNotFound(wanted.clone()));
+            }
+            for i in matches {
+                if !chosen.contains(&i) {
+                    chosen.push(i);
+                }
+            }
+        }
+        chosen
+    } else {
+        match select_targets_interactive(&cfg.image_path, &targets)? {
+            Some(list) => list,
+            None => {
+                println!("Cancelled — no changes made.");
+                return Ok(());
+            }
+        }
+    };
+
+    if selected_indices.is_empty() {
+        println!("Nothing selected — no changes made.");
+        return Ok(());
+    }
+
+    let report = apply_extracted_debloat(&workspace, &targets, &selected_indices)?;
+    println!(
+        "Debloated {} app(s) in {:.3}s | Saved: {:.2} MiB",
+        report.removed_apps.len(),
+        report.elapsed.as_secs_f64(),
+        mib(report.saved_bytes)
+    );
+    println!("  Backup saved: {}", report.backup_dir.display());
+    for app in &report.removed_apps {
+        println!("  - {app}");
     }
     Ok(())
 }

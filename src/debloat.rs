@@ -11,6 +11,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use tracing::info;
@@ -33,9 +34,15 @@ const EROFS_INODE_FLAT_COMPRESSION_LEGACY: u16 = 1;
 const S_IFMT: u32 = 0o170000;
 const S_IFDIR: u32 = 0o040000;
 
-/// An APK/app-directory candidate discovered directly inside an EROFS image.
+/// An APK/app-directory candidate discovered in an EROFS image or extracted directory.
 #[derive(Debug, Clone)]
 pub struct AppTarget {
+    /// Partition name when scanning an `extracted/` directory (empty for single `.img`).
+    pub partition: String,
+    /// Android package name extracted from APK (e.g. `com.android.chrome`).
+    pub package_name: String,
+    /// Visible app label extracted from APK (e.g. `Chrome`).
+    pub app_label: String,
     /// Owning path to delete (e.g. `/app/TranssionCamera`).
     pub path: String,
     /// Parent directory path (e.g. `/app`).
@@ -56,6 +63,15 @@ pub struct AppTarget {
     pub disk_bytes: u64,
     /// Free data extents `(byte_offset, byte_len)` belonging exclusively to this subtree.
     freed_extents: Vec<(u64, u64)>,
+}
+
+/// Report returned after removing app(s) from an `extracted/` workspace directory.
+#[derive(Debug, Clone)]
+pub struct ExtractedDebloatReport {
+    pub removed_apps: Vec<String>,
+    pub saved_bytes: u64,
+    pub backup_dir: PathBuf,
+    pub elapsed: Duration,
 }
 
 /// Report returned after performing a surgical debloat edit.
@@ -264,6 +280,9 @@ pub fn scan_app_targets(image_path: &Path) -> Result<(ErofsSuperblock, Vec<AppTa
         }
 
         targets.push(AppTarget {
+            partition: String::new(),
+            package_name: String::new(),
+            app_label: String::new(),
             path: target_path,
             parent_path,
             entry_name,
@@ -290,7 +309,409 @@ pub fn scan_app_targets(image_path: &Path) -> Result<(ErofsSuperblock, Vec<AppTa
     Ok((sb, targets))
 }
 
-/// Interactive terminal selector. Returns selected indices, or `None` if cancelled.
+/// Scan an `extracted/` directory (or single extracted partition) in parallel, enriching each
+/// APK target with its package name and visible label (cached under `config/debloat_labels.json`).
+pub fn scan_extracted_targets(dir: &Path) -> Result<(PathBuf, Vec<AppTarget>)> {
+    let pb = spinner(&format!(
+        "scanning extracted APKs in {}",
+        dir.display()
+    ));
+
+    let (workspace, partitions): (PathBuf, Vec<(String, PathBuf)>) =
+        if dir.file_name().and_then(|s| s.to_str()) == Some("extracted") {
+            let ws = dir
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf();
+            let mut parts = Vec::new();
+            for entry in fs::read_dir(dir)? {
+                let p = entry?.path();
+                if p.is_dir()
+                    && let Some(name) = p.file_name().and_then(|s| s.to_str())
+                {
+                    parts.push((name.to_string(), p));
+                }
+            }
+            parts.sort_by(|a, b| a.0.cmp(&b.0));
+            (ws, parts)
+        } else {
+            let name = dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("partition")
+                .to_string();
+            let parent = dir
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let ws = if parent.file_name().and_then(|s| s.to_str()) == Some("extracted") {
+                parent
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."))
+                    .to_path_buf()
+            } else {
+                parent.to_path_buf()
+            };
+            (ws, vec![(name, dir.to_path_buf())])
+        };
+
+    // Walk all partitions to discover APKs grouped by owning app directory.
+    struct RawCandidate {
+        partition: String,
+        rel_path: String,
+        is_dir: bool,
+        apk_count: usize,
+        first_apk: PathBuf,
+        abs_target: PathBuf,
+    }
+
+    let mut grouped: BTreeMap<(String, String), RawCandidate> = BTreeMap::new();
+    for (part_name, part_root) in &partitions {
+        let mut apks = Vec::new();
+        collect_apks_fs(part_root, part_root, 0, &mut apks)?;
+        for (rel_apk, abs_apk) in apks {
+            let (owning_rel, is_dir) = owning_target_for_apk(&rel_apk);
+            let abs_target = part_root.join(owning_rel.trim_start_matches('/'));
+            grouped
+                .entry((part_name.clone(), owning_rel.clone()))
+                .and_modify(|c| c.apk_count += 1)
+                .or_insert(RawCandidate {
+                    partition: part_name.clone(),
+                    rel_path: owning_rel,
+                    is_dir,
+                    apk_count: 1,
+                    first_apk: abs_apk,
+                    abs_target,
+                });
+        }
+    }
+
+    let candidates: Vec<RawCandidate> = grouped.into_values().collect();
+    let cache_path = workspace.join("config").join("debloat_labels.json");
+    let mut cache = load_label_cache(&cache_path);
+    let has_aapt2 = Command::new("aapt2").arg("version").output().is_ok();
+
+    let jobs = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(4)
+        .min(candidates.len().max(1));
+
+    pb.set_message(format!(
+        "reading metadata for {} APKs ({jobs} threads)",
+        candidates.len()
+    ));
+
+    let chunk_size = candidates.len().div_ceil(jobs).max(1);
+    let cache_ref = &cache;
+    let results: Vec<(String, u64, String, String, AppTarget)> = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for slice in candidates.chunks(chunk_size) {
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::with_capacity(slice.len());
+                for c in slice {
+                    let (file_count, total_bytes) = if c.is_dir {
+                        dir_stats_fs(&c.abs_target)
+                    } else {
+                        (1usize, fs::metadata(&c.abs_target).map(|m| m.len()).unwrap_or(0))
+                    };
+                    let apk_size = fs::metadata(&c.first_apk).map(|m| m.len()).unwrap_or(0);
+                    let cache_key = format!("{}:{}", c.partition, c.rel_path);
+                    let (pkg, label) = if let Some((sz, p, l)) = cache_ref.get(&cache_key)
+                        && *sz == apk_size
+                    {
+                        (p.clone(), l.clone())
+                    } else if has_aapt2 {
+                        extract_apk_badging(&c.first_apk)
+                    } else {
+                        (String::new(), String::new())
+                    };
+                    let (parent_path, entry_name) = split_parent(&c.rel_path);
+                    let target = AppTarget {
+                        partition: c.partition.clone(),
+                        package_name: pkg.clone(),
+                        app_label: label.clone(),
+                        path: c.rel_path.clone(),
+                        parent_path,
+                        entry_name,
+                        is_dir: c.is_dir,
+                        apk_count: c.apk_count,
+                        file_count,
+                        inode_count: file_count,
+                        logical_bytes: total_bytes,
+                        disk_bytes: total_bytes,
+                        freed_extents: Vec::new(),
+                    };
+                    local.push((cache_key, apk_size, pkg, label, target));
+                }
+                local
+            }));
+        }
+        let mut all = Vec::with_capacity(candidates.len());
+        for h in handles {
+            if let Ok(part) = h.join() {
+                all.extend(part);
+            }
+        }
+        all
+    });
+
+    let mut targets = Vec::with_capacity(results.len());
+    let mut cache_dirty = false;
+    for (key, sz, pkg, label, target) in results {
+        let needs_update = !matches!(cache.get(&key), Some((old_sz, _, _)) if *old_sz == sz);
+        if needs_update && has_aapt2 {
+            cache.insert(key, (sz, pkg, label));
+            cache_dirty = true;
+        }
+        targets.push(target);
+    }
+
+    if cache_dirty {
+        let _ = save_label_cache(&cache_path, &cache);
+    }
+
+    targets.sort_by(|a, b| {
+        b.disk_bytes
+            .cmp(&a.disk_bytes)
+            .then_with(|| a.partition.cmp(&b.partition))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    pb.finish_and_clear();
+    info!(dir = %dir.display(), apps = targets.len(), "scanned extracted APKs");
+    Ok((workspace, targets))
+}
+
+/// Remove selected app directories from `extracted/<partition>/` by moving them to
+/// `<workspace>/debloated/<partition>/<path>` and recording them in `config/<partition>/debloat.json`.
+pub fn apply_extracted_debloat(
+    workspace: &Path,
+    targets: &[AppTarget],
+    selected_indices: &[usize],
+) -> Result<ExtractedDebloatReport> {
+    let start = Instant::now();
+    let backup_dir = workspace.join("debloated");
+    let mut removed_apps = Vec::with_capacity(selected_indices.len());
+    let mut saved_bytes = 0u64;
+    let mut by_part: BTreeMap<String, Vec<RemovedEntry>> = BTreeMap::new();
+
+    for &idx in selected_indices {
+        let t = &targets[idx];
+        let src = workspace
+            .join("extracted")
+            .join(&t.partition)
+            .join(t.path.trim_start_matches('/'));
+        let dst = backup_dir
+            .join(&t.partition)
+            .join(t.path.trim_start_matches('/'));
+        if !src.exists() {
+            continue;
+        }
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if dst.exists() {
+            if dst.is_dir() {
+                fs::remove_dir_all(&dst)?;
+            } else {
+                fs::remove_file(&dst)?;
+            }
+        }
+        fs::rename(&src, &dst)?;
+        saved_bytes += t.logical_bytes;
+        removed_apps.push(format!("[{}] {}", t.partition, t.path));
+        by_part
+            .entry(t.partition.clone())
+            .or_default()
+            .push(RemovedEntry {
+                path: t.path.clone(),
+                parent_path: t.parent_path.clone(),
+                entry_name: t.entry_name.clone(),
+                nid: 0,
+                file_type: if t.is_dir { EROFS_FT_DIR } else { 1 },
+                is_dir: t.is_dir,
+                inode_count: t.inode_count,
+                logical_bytes: t.logical_bytes,
+                disk_bytes: t.disk_bytes,
+            });
+    }
+
+    for (part, entries) in by_part {
+        let cfg_path = workspace.join("config").join(&part).join("debloat.json");
+        let mut cfg = if cfg_path.is_file() {
+            DebloatConfig::from_json_file(&cfg_path)?
+        } else {
+            DebloatConfig {
+                version: 1,
+                source_image: workspace.join(format!("{part}.img")).display().to_string(),
+                target_image: workspace.join(format!("{part}.img")).display().to_string(),
+                original_inos: 0,
+                removed: Vec::new(),
+            }
+        };
+        for e in entries {
+            if !cfg.removed.iter().any(|r| r.path == e.path) {
+                cfg.removed.push(e);
+            }
+        }
+        if let Some(parent) = cfg_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&cfg_path, cfg.to_json().to_pretty_string())?;
+    }
+
+    Ok(ExtractedDebloatReport {
+        removed_apps,
+        saved_bytes,
+        backup_dir,
+        elapsed: start.elapsed(),
+    })
+}
+
+/// Case-insensitive search match across visible app label, package name, entry name, path, and partition.
+pub fn matches_target_query(target: &AppTarget, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    let q = query.to_ascii_lowercase();
+    target.app_label.to_ascii_lowercase().contains(&q)
+        || target.package_name.to_ascii_lowercase().contains(&q)
+        || target.entry_name.to_ascii_lowercase().contains(&q)
+        || target.path.to_ascii_lowercase().contains(&q)
+        || target.partition.to_ascii_lowercase().contains(&q)
+}
+
+fn collect_apks_fs(
+    root: &Path,
+    dir: &Path,
+    depth: usize,
+    out: &mut Vec<(String, PathBuf)>,
+) -> Result<()> {
+    if depth > 5 {
+        return Ok(());
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return Ok(());
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() {
+            collect_apks_fs(root, &path, depth + 1, out)?;
+        } else if ft.is_file() && path.extension().and_then(|e| e.to_str()) == Some("apk") {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            let rel = format!("/{rel}");
+            out.push((rel, path));
+        }
+    }
+    Ok(())
+}
+
+fn dir_stats_fs(dir: &Path) -> (usize, u64) {
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    let Ok(rd) = fs::read_dir(dir) else {
+        return (0, 0);
+    };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_dir() {
+            let (f, b) = dir_stats_fs(&path);
+            files += f;
+            bytes += b;
+        } else if meta.is_file() {
+            files += 1;
+            bytes += meta.len();
+        }
+    }
+    (files, bytes)
+}
+
+fn extract_apk_badging(apk: &Path) -> (String, String) {
+    let Ok(out) = Command::new("aapt2")
+        .args(["dump", "badging"])
+        .arg(apk)
+        .output()
+    else {
+        return (String::new(), String::new());
+    };
+    if !out.status.success() {
+        return (String::new(), String::new());
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    parse_aapt2_badging(&text)
+}
+
+fn parse_aapt2_badging(text: &str) -> (String, String) {
+    let mut pkg = String::new();
+    let mut label = String::new();
+    for line in text.lines() {
+        if pkg.is_empty()
+            && let Some(rest) = line.strip_prefix("package: name='")
+            && let Some(end) = rest.find('\'')
+        {
+            pkg = rest[..end].to_string();
+        } else if label.is_empty()
+            && let Some(rest) = line.strip_prefix("application-label:'")
+            && let Some(end) = rest.find('\'')
+        {
+            label = rest[..end].to_string();
+        }
+        if !pkg.is_empty() && !label.is_empty() {
+            break;
+        }
+    }
+    (pkg, label)
+}
+
+fn load_label_cache(path: &Path) -> BTreeMap<String, (u64, String, String)> {
+    let mut map = BTreeMap::new();
+    let Ok(text) = fs::read_to_string(path) else {
+        return map;
+    };
+    let Ok(JsonValue::Object(root)) = JsonValue::parse(&text) else {
+        return map;
+    };
+    for (k, v) in root {
+        let Some(o) = v.as_object() else {
+            continue;
+        };
+        let sz = o.get("size").and_then(JsonValue::as_u64).unwrap_or(0);
+        let pkg = o.get("pkg").and_then(JsonValue::as_str).unwrap_or("").to_string();
+        let label = o.get("label").and_then(JsonValue::as_str).unwrap_or("").to_string();
+        map.insert(k, (sz, pkg, label));
+    }
+    map
+}
+
+fn save_label_cache(path: &Path, map: &BTreeMap<String, (u64, String, String)>) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut root = BTreeMap::new();
+    for (k, (sz, pkg, label)) in map {
+        let mut o = BTreeMap::new();
+        o.insert("size".into(), JsonValue::Number(*sz));
+        o.insert("pkg".into(), JsonValue::String(pkg.clone()));
+        o.insert("label".into(), JsonValue::String(label.clone()));
+        root.insert(k.clone(), JsonValue::Object(o));
+    }
+    fs::write(path, JsonValue::Object(root).to_pretty_string())?;
+    Ok(())
+}
+
+/// Interactive terminal selector with always-on type-to-filter (by label, package, name, path, partition).
+/// Returns selected indices into `targets`, or `None` if cancelled.
 pub fn select_targets_interactive(
     image_path: &Path,
     targets: &[AppTarget],
@@ -302,6 +723,7 @@ pub fn select_targets_interactive(
     let _guard = RawTermGuard::enable()?;
     let mut stdout = io::stdout();
     let mut selected = vec![false; targets.len()];
+    let mut query = String::new();
     let mut cursor = 0usize;
     let mut scroll = 0usize;
 
@@ -314,6 +736,18 @@ pub fn select_targets_interactive(
         let mut buf = [0u8; 8];
 
         loop {
+            let visible: Vec<usize> = targets
+                .iter()
+                .enumerate()
+                .filter_map(|(i, t)| matches_target_query(t, &query).then_some(i))
+                .collect();
+            if visible.is_empty() {
+                cursor = 0;
+                scroll = 0;
+            } else if cursor >= visible.len() {
+                cursor = visible.len() - 1;
+            }
+
             let rows = terminal_rows().max(12);
             let list_height = rows.saturating_sub(6).max(4);
             if cursor < scroll {
@@ -326,7 +760,9 @@ pub fn select_targets_interactive(
                 &mut stdout,
                 image_path,
                 targets,
+                &visible,
                 &selected,
+                &query,
                 cursor,
                 scroll,
                 list_height,
@@ -336,8 +772,9 @@ pub fn select_targets_interactive(
             if n == 0 {
                 return Ok(None);
             }
+
             match buf[0] {
-                b'q' | b'Q' | 3 => return Ok(None), // q or Ctrl-C
+                3 => return Ok(None), // Ctrl-C always cancels.
                 b'\r' | b'\n' => {
                     let chosen: Vec<usize> = selected
                         .iter()
@@ -346,28 +783,53 @@ pub fn select_targets_interactive(
                         .collect();
                     return Ok(Some(chosen));
                 }
-                b' ' => {
-                    selected[cursor] = !selected[cursor];
+                b'\t' => {
+                    if let Some(&target_idx) = visible.get(cursor) {
+                        selected[target_idx] = !selected[target_idx];
+                    }
                 }
-                b'j' => cursor = (cursor + 1).min(targets.len() - 1),
-                b'k' => cursor = cursor.saturating_sub(1),
-                b'g' => cursor = 0,
-                b'G' => cursor = targets.len() - 1,
+                127 | 8 => {
+                    query.pop();
+                    cursor = 0;
+                    scroll = 0;
+                }
+                21 => {
+                    // Ctrl-U clears the entire filter query.
+                    query.clear();
+                    cursor = 0;
+                    scroll = 0;
+                }
                 0x1b => {
                     if n == 1 {
-                        return Ok(None); // Bare Esc cancels.
-                    }
-                    if n >= 3 && buf[1] == b'[' {
+                        if !query.is_empty() {
+                            query.clear();
+                            cursor = 0;
+                            scroll = 0;
+                        } else {
+                            return Ok(None); // Bare Esc on empty filter cancels.
+                        }
+                    } else if n >= 3 && buf[1] == b'[' {
                         match buf[2] {
-                            b'A' => cursor = cursor.saturating_sub(1), // Up
-                            b'B' => cursor = (cursor + 1).min(targets.len() - 1), // Down
-                            b'5' => cursor = cursor.saturating_sub(list_height), // PgUp
-                            b'6' => cursor = (cursor + list_height).min(targets.len() - 1), // PgDn
-                            b'H' => cursor = 0, // Home
-                            b'F' => cursor = targets.len() - 1, // End
+                            b'A' => cursor = cursor.saturating_sub(1),
+                            b'B' if !visible.is_empty() => {
+                                cursor = (cursor + 1).min(visible.len() - 1);
+                            }
+                            b'5' => cursor = cursor.saturating_sub(list_height),
+                            b'6' if !visible.is_empty() => {
+                                cursor = (cursor + list_height).min(visible.len() - 1);
+                            }
+                            b'H' => cursor = 0,
+                            b'F' if !visible.is_empty() => {
+                                cursor = visible.len() - 1;
+                            }
                             _ => {}
                         }
                     }
+                }
+                b if (0x20..=0x7e).contains(&b) => {
+                    query.push(b as char);
+                    cursor = 0;
+                    scroll = 0;
                 }
                 _ => {}
             }
@@ -1163,11 +1625,14 @@ fn punch_hole(file: &File, offset: u64, len: u64) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_tui(
     stdout: &mut impl Write,
     image_path: &Path,
     targets: &[AppTarget],
+    visible: &[usize],
     selected: &[bool],
+    query: &str,
     cursor: usize,
     scroll: usize,
     list_height: usize,
@@ -1189,8 +1654,9 @@ fn render_tui(
     write!(stdout, "\x1b[H\x1b[2J")?;
     writeln!(
         stdout,
-        "\x1b[1mopreker debloat\x1b[0m  {}  ({} apps)\r",
+        "\x1b[1mopreker debloat\x1b[0m  {}  ({}/{} apps)\r",
         image_path.file_name().and_then(|s| s.to_str()).unwrap_or(""),
+        visible.len(),
         targets.len()
     )?;
     writeln!(
@@ -1199,24 +1665,37 @@ fn render_tui(
         mib(saved_disk),
         mib(saved_logical)
     )?;
-    writeln!(
-        stdout,
-        "  SEL  {:>10}  {:>10}  PATH\r",
-        "DISK", "LOGICAL"
-    )?;
-    writeln!(stdout, "{}\r", "-".repeat(72))?;
+    let filter_bar = if !query.is_empty() {
+        format!("Search: \x1b[36m{query}_\x1b[0m  (Backspace: erase | Esc/Ctrl-U: clear)")
+    } else {
+        "Search: \x1b[36m_\x1b[0m  (just type label, package, or path)".into()
+    };
+    writeln!(stdout, "{filter_bar}\r")?;
+    writeln!(stdout, "{}\r", "-".repeat(88))?;
 
-    let end = (scroll + list_height).min(targets.len());
-    for (i, t) in targets.iter().enumerate().take(end).skip(scroll) {
+    let end = (scroll + list_height).min(visible.len());
+    for (row_idx, &i) in visible.iter().enumerate().take(end).skip(scroll) {
+        let t = &targets[i];
         let mark = if selected[i] { "x" } else { " " };
+        let part_tag = if t.partition.is_empty() {
+            String::new()
+        } else {
+            format!("[{}] ", t.partition)
+        };
+        let label_part = if !t.app_label.is_empty() && !t.package_name.is_empty() {
+            format!("{} ({})  ", t.app_label, t.package_name)
+        } else if !t.package_name.is_empty() {
+            format!("{}  ", t.package_name)
+        } else {
+            String::new()
+        };
         let line = format!(
-            "  [{mark}]  {:>7.2} MiB  {:>7.2} MiB  {}{}",
+            "  [{mark}]  {:>7.2} MiB  {part_tag}{label_part}{}{}",
             mib(t.disk_bytes),
-            mib(t.logical_bytes),
             t.path,
             if t.is_dir { "/" } else { "" }
         );
-        if i == cursor {
+        if row_idx == cursor {
             writeln!(stdout, "\x1b[7m{line}\x1b[0m\r")?;
         } else if selected[i] {
             writeln!(stdout, "\x1b[32m{line}\x1b[0m\r")?;
@@ -1225,10 +1704,10 @@ fn render_tui(
         }
     }
 
-    writeln!(stdout, "{}\r", "-".repeat(72))?;
+    writeln!(stdout, "{}\r", "-".repeat(88))?;
     write!(
         stdout,
-        "↑/↓ j/k: move | Space: select | Enter: confirm & repack | q/Esc: cancel"
+        "Type to search | Tab: select | ↑/↓: move | Enter: confirm | Esc/Ctrl-C: cancel"
     )?;
     stdout.flush()?;
     Ok(())
@@ -1360,5 +1839,39 @@ mod tests {
             owning_target_for_apk("/operator/app/Single.apk"),
             ("/operator/app/Single.apk".into(), false)
         );
+    }
+
+    #[test]
+    fn parse_aapt2_badging_extracts_package_and_label() {
+        let sample = "\
+package: name='com.android.chrome' versionCode='123' versionName='128.0'\n\
+application-label:'Chrome'\n\
+application-label-id:'Chrome'\n";
+        let (pkg, label) = parse_aapt2_badging(sample);
+        assert_eq!(pkg, "com.android.chrome");
+        assert_eq!(label, "Chrome");
+    }
+
+    #[test]
+    fn matches_target_query_searches_label_pkg_and_path() {
+        let t = AppTarget {
+            partition: "product_a".into(),
+            package_name: "com.android.chrome".into(),
+            app_label: "Chrome".into(),
+            path: "/app/Chrome".into(),
+            parent_path: "/app".into(),
+            entry_name: "Chrome".into(),
+            is_dir: true,
+            apk_count: 1,
+            file_count: 1,
+            inode_count: 1,
+            logical_bytes: 100,
+            disk_bytes: 100,
+            freed_extents: Vec::new(),
+        };
+        assert!(matches_target_query(&t, "chrome"));
+        assert!(matches_target_query(&t, "com.android"));
+        assert!(matches_target_query(&t, "product_a"));
+        assert!(!matches_target_query(&t, "firefox"));
     }
 }
