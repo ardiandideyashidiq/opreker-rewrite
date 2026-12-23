@@ -352,6 +352,8 @@ fn repack_erofs_inner(
         .collect();
     let mut comp_results: HashMap<usize, CompressedFileData> = HashMap::new();
     if let Some(pool_ref) = pool.as_ref() {
+        let comp_total: u64 = comp_indices.iter().map(|&i| planned[i].file_size).sum();
+        let comp_pb = byte_bar(comp_total, &format!("compress {label}"));
         let mut batch = Vec::new();
         let mut batch_bytes = 0u64;
         const BATCH_LIMIT: u64 = 128 * 1024 * 1024;
@@ -366,7 +368,10 @@ fn repack_erofs_inner(
                             || (use_hc.then(|| crate::lz4hc::Lz4HcState::new(96)), vec![0u8; 32 * 1024 + 512]),
                             |(hc_state, tmp), (i, p)| {
                                 let bytes = fs::read(p)?;
-                                Ok((*i, compress_file_vle_lz4(&bytes, hc_state.as_mut(), tmp)))
+                                let len = bytes.len() as u64;
+                                let cdata = compress_file_vle_lz4(&bytes, hc_state.as_mut(), tmp);
+                                comp_pb.inc(len);
+                                Ok((*i, cdata))
                             },
                         )
                         .collect()
@@ -386,7 +391,10 @@ fn repack_erofs_inner(
                         || (use_hc.then(|| crate::lz4hc::Lz4HcState::new(96)), vec![0u8; 32 * 1024 + 512]),
                         |(hc_state, tmp), (i, p)| {
                             let bytes = fs::read(p)?;
-                            Ok((*i, compress_file_vle_lz4(&bytes, hc_state.as_mut(), tmp)))
+                            let len = bytes.len() as u64;
+                            let cdata = compress_file_vle_lz4(&bytes, hc_state.as_mut(), tmp);
+                            comp_pb.inc(len);
+                            Ok((*i, cdata))
                         },
                     )
                     .collect()
@@ -395,6 +403,7 @@ fn repack_erofs_inner(
                 comp_results.insert(i, d);
             }
         }
+        comp_pb.finish_and_clear();
     }
 
     for (entry_idx, entry) in planned.iter_mut().enumerate() {
