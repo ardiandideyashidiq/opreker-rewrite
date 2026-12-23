@@ -162,6 +162,7 @@ fn run() -> Result<()> {
         "dex-inject" => cmd_dex_inject_cli(&args[1..]),
         "dex" => cmd_dex_cli(&args[1..]),
         "fastboot" => cmd_fastboot_cli(&args[1..]),
+        "pack-super" => cmd_pack_super_cli(&args[1..]),
         other => Err(Error::InvalidFormat(format!(
             "unknown subcommand '{other}' (run --help for usage)"
         ))),
@@ -2865,6 +2866,157 @@ fn cmd_fastboot_cli(args: &[String]) -> Result<()> {
             "unknown fastboot subcommand '{other}' (expected devices|getvar|flash|reboot)"
         ))),
     }
+}
+
+fn cmd_pack_super_cli(args: &[String]) -> Result<()> {
+    let mut device_size: Option<u64> = None;
+    let mut super_name = "super".to_string();
+    let mut metadata_max_size = 65536u32;
+    let mut metadata_slots = 3u32;
+    let mut virtual_ab = false;
+    let mut sparse = false;
+    let mut include_empty_b = false;
+    let mut groups: Vec<(String, u64)> = Vec::new();
+    let mut inputs: Vec<PathBuf> = Vec::new();
+    let mut out_path: Option<PathBuf> = None;
+    let mut i = 0;
+
+    while i < args.len() {
+        match args[i].as_str() {
+            "--device-size" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| Error::InvalidFormat("missing --device-size value".into()))?;
+                device_size = Some(opreker::lp_writer::parse_size_arg(v)?);
+            }
+            "--super-name" => {
+                i += 1;
+                super_name = args
+                    .get(i)
+                    .ok_or_else(|| Error::InvalidFormat("missing --super-name value".into()))?
+                    .clone();
+            }
+            "--metadata-size" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| Error::InvalidFormat("missing --metadata-size value".into()))?;
+                metadata_max_size = opreker::lp_writer::parse_size_arg(v)? as u32;
+            }
+            "--metadata-slots" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| Error::InvalidFormat("missing --metadata-slots value".into()))?;
+                metadata_slots = v
+                    .parse::<u32>()
+                    .map_err(|_| Error::InvalidFormat("invalid --metadata-slots".into()))?;
+            }
+            "--group" => {
+                i += 1;
+                let spec = args
+                    .get(i)
+                    .ok_or_else(|| Error::InvalidFormat("missing --group <name:bytes>".into()))?;
+                let (gname, gsz) = spec
+                    .split_once(':')
+                    .ok_or_else(|| Error::InvalidFormat("expected --group <name:bytes>".into()))?;
+                groups.push((gname.to_string(), opreker::lp_writer::parse_size_arg(gsz)?));
+            }
+            "--virtual-ab" => virtual_ab = true,
+            "--sparse" => sparse = true,
+            "--include-empty-b" => include_empty_b = true,
+            "-o" | "--out" | "--output" => {
+                i += 1;
+                out_path = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| Error::InvalidFormat("missing -o value".into()))?,
+                ));
+            }
+            other if other.starts_with('-') => {
+                return Err(Error::InvalidFormat(format!("unknown pack-super flag '{other}'")));
+            }
+            other => inputs.push(PathBuf::from(other)),
+        }
+        i += 1;
+    }
+
+    let device_size = device_size.ok_or_else(|| {
+        Error::InvalidFormat(
+            "usage: opreker pack-super <dir|img...> --device-size <bytes|0xhex> [--group name:bytes] [--virtual-ab] [--include-empty-b] [--sparse] -o <super.img>".into(),
+        )
+    })?;
+    let out_path = out_path.ok_or_else(|| Error::InvalidFormat("pack-super requires -o <super.img>".into()))?;
+
+    // Expand directory inputs into sorted *.img files.
+    let mut img_files = Vec::new();
+    for inp in inputs {
+        if inp.is_dir() {
+            let mut found = Vec::new();
+            for entry in fs::read_dir(&inp)? {
+                let p = entry?.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("img")
+                    && p.file_stem().and_then(|s| s.to_str()) != Some("super")
+                    && is_erofs_image(&p)
+                {
+                    found.push(p);
+                }
+            }
+            found.sort();
+            img_files.extend(found);
+        } else {
+            img_files.push(inp);
+        }
+    }
+    if img_files.is_empty() {
+        return Err(Error::InvalidFormat("no partition images provided to pack-super".into()));
+    }
+
+    let mut partitions = Vec::with_capacity(img_files.len());
+    for img in img_files {
+        let name = img
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| Error::InvalidFormat(format!("invalid image filename {}", img.display())))?
+            .to_string();
+        let group = if name.ends_with("_b") {
+            "main_b".to_string()
+        } else if name.ends_with("_a") || groups.is_empty() {
+            "main_a".to_string()
+        } else {
+            groups[0].0.clone()
+        };
+        partitions.push(opreker::lp_writer::SuperPartSpec {
+            name,
+            group,
+            image: Some(img),
+            size_bytes: 0,
+            readonly: true,
+        });
+    }
+
+    let opts = opreker::lp_writer::PackSuperOptions {
+        device_size,
+        super_name,
+        metadata_max_size,
+        metadata_slots,
+        virtual_ab,
+        sparse,
+        include_empty_b,
+        groups,
+        partitions,
+        out_path,
+    };
+    let rep = opreker::lp_writer::pack_super(&opts)?;
+    println!(
+        "Packed {} ({:.2} MiB file, {:.2} MiB used, {} partitions, {} sparse chunks) in {:.3}s",
+        rep.out_path.display(),
+        mib(rep.out_file_bytes),
+        mib(rep.used_bytes),
+        rep.partition_count,
+        rep.sparse_chunks,
+        rep.elapsed.as_secs_f64()
+    );
+    Ok(())
 }
 
 fn parse_io_pair(args: &[String], name: &str) -> Result<(PathBuf, Option<PathBuf>)> {

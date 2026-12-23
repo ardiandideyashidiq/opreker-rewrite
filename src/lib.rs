@@ -17,6 +17,7 @@ pub mod fastboot;
 pub mod fs_utils;
 pub mod json;
 pub mod lp;
+pub mod lp_writer;
 pub mod lz4hc;
 pub mod merge;
 pub mod patch_apk;

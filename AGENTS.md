@@ -4,8 +4,8 @@ Pure-Rust Android `super.img` / EROFS toolkit and port-ROM debugging CLI.
 
 ## Project & Build
 - **Language**: Rust (edition 2024), linked with `mold` via [.cargo/config.toml](.cargo/config.toml) (`clang` + `-fuse-ld=/usr/bin/mold`).
-- **Dependencies**: `tracing`, `tracing-subscriber` (`env-filter`), `indicatif`, `rayon` (parallel bulk loops), `lz4_flex` (legacy LZ4 EROFS reader), `zip` (`deflate`, APK inspection), and `adb_client` (`--no-default-features`, pure-Rust ADB server client with CLI fallback).
-- **External tools** (non-EROFS fallback / rebuild only): `apktool` / `zipalign` / `apksigner` / `keytool` (APK rebuild & signing), `aapt2` (badging/resources fallback only), `adb` CLI (fallback when `adb_client` cannot connect). Zero external EROFS binaries (`fsck.erofs`, `dump.erofs`, `mkfs.erofs` fully dropped).
+- **Dependencies**: `tracing`, `tracing-subscriber` (`env-filter`), `indicatif`, `rayon` (parallel bulk loops), `lz4_flex` (legacy LZ4 EROFS reader), `zip` (`deflate`, APK inspection), `adb_client` (`default-features = false, features = ["usb"]`, pure-Rust ADB server/USB client), and `droidkraft-fastboot` (`Backend::Native`, pure-Rust `nusb` fastboot with sparse flashing).
+- **External tools** (remaining only): `apksigner` / `keytool` in `src/patch_apk.rs` only, plus optional interactive `$EDITOR` in `src/prop.rs`. Zero external EROFS, `lpmake`, `adb`, `fastboot`, `aapt2`, `apktool`, `zipalign`, `abx2xml`/`xml2abx`, `unzip`, `file`, `sha256sum`, `grep`, `find`, or `ddc` query binaries.
 - **Logging**: `tracing` writes to `stderr` (`RUST_LOG=info|debug|warn|off`). `indicatif` progress bars/spinners also render to `stderr` so `stdout` stays pipe-safe.
 - **Verify changes with**:
   ```bash
@@ -15,18 +15,27 @@ Pure-Rust Android `super.img` / EROFS toolkit and port-ROM debugging CLI.
 ## Module Map
 - `src/sparse.rs` — Android sparse image parser (`RAW`, `FILL`, `DONT_CARE`, `CRC32`) + raw fallback.
 - `src/lp.rs` — Logical Partition (LP) metadata parser.
+- `src/lp_writer.rs` — Pure-Rust parallel `super.img` (LP v10.2) packer (`copy_file_range()` zero-copy/reflink, raw & sparse v1.0, `--virtual-ab`, `--include-empty-b`).
 - `src/extract.rs` — Parallel `super.img` partition extractor (`copy_file_range` + sparse holes; skips all-zero/`DONT_CARE` placeholders by default).
 - `src/erofs.rs` — Pure-Rust EROFS metadata scanner & parallel `rayon` unpacker (`uid`, `gid`, `mode`, `mtime`, `security.selinux`, xattrs), `is_empty_or_zero_image()`, and `dump_erofs_path()`.
+- `src/erofs_fsck.rs` — Pure-Rust parallel `fsck.erofs` verifier (superblock CRC32C, bounds, dir sort/cycle checks, full extent decompression).
 - `src/erofs_zmap.rs` — Pure-Rust `z_erofs` VLE extent mapper and LZ4 `lz4_0padding` decompressor (Layout `1` legacy & Layout `3` compact 4B/2B + `BIG_PCLUSTER`).
 - `src/erofs_writer.rs` — Pure-Rust uncompressed & parallel `rayon` VLE LZ4 (`lz4_0padding`, Layout `1`) EROFS writer (CRC32C `sb_csum`, compact/extended inodes, inline xattrs, sorted flat-plain dirs).
+- `src/lz4hc.rs` — Pure-Rust warm hash-chain LZ4-HC compressor (with `PLAIN` fallback when `consumed <= max_out.min(remain)` to prevent duplicate extents in the same 4 KiB lcluster).
 - `src/repack.rs` — Auto SELinux/permission resolver & shared repack types.
 - `src/debloat.rs` — Unpack-free APK scanner (groups by deepest `app`/`priv-app`/`overlay` dir, incl. `/operator/app/<App>/`), raw `termios` TUI, surgical unlink/restore, and `debloated/<partition>/<path>` backup.
 - `src/prop.rs` — Unpack-free `.prop` scanner, interactive (`$VISUAL`/`$EDITOR`/`nano`/`vi`) & non-interactive editor, and surgical block-append writer.
 - `src/merge.rs` — Parallel partition merger into `extracted/<target>/` with idempotent `import /<mount>/etc/build.prop` lines.
-- `src/adb.rs` — Pure-Rust `adb_client` orchestration with `adb` CLI fallback (`status`, `mount`, `unmount`, `restart [--lights]`, `resetprop`, `avc`, `logcat`, `tombstone`, `ui`, `launcher`, `sepolicy`, `audit`).
-- `src/apk_meta.rs` — Pure-Rust APK reader (`zip` + binary AXML + `resources.arsc` badging, `xmltree`, string & key dumps).
-- `src/scan.rs` — Port-ROM mismatch scanner (identity, Transsion 4095 backlight props, optical FP props, RRO brightness collisions).
-- `src/patch_apk.rs` — Pure-Rust XML resource stripper + `apktool` rebuild + `zipalign` + `apksigner`.
+- `src/adb.rs` — Pure-Rust `adb_client` orchestration (zero `adb` CLI fallback; `status`, `mount`, `unmount`, `restart [--lights]`, `resetprop`, `avc`, `logcat`, `tombstone`, `ui`, `launcher`, `sepolicy`, `audit`, `adb_pull`).
+- `src/fastboot.rs` — Pure-Rust `droidkraft-fastboot` wrapper (`Backend::Native`, `devices`, `getvar <name|all>`, `flash`, `reboot`).
+- `src/abx.rs` — Pure-Rust Android Binary XML v0 (`ABX\0`) decoder & encoder (`abx2xml` / `xml2abx`).
+- `src/apk_meta.rs` — Pure-Rust APK reader/patcher (`zip` + binary AXML + `resources.arsc` badging, `xmltree`, string & key dumps, `strip_arsc_resources`).
+- `src/apk_align.rs` — Pure-Rust APK `zipalign` (4-byte & page-aligned `.so` padding).
+- `src/apk_sign.rs` — Pure-Rust APK Signing Block v2/v3 cert parser (`cert-info`, DER hex, SHA-256, Java `Arrays.hashCode`) & surgical ZIP injector (`dex-inject`).
+- `src/dex.rs` — Pure-Rust DEX `035`–`040` parser & verifier (`verify`, `list-classes`, `find-refs`, `class-info`).
+- `src/fs_utils.rs` — Pure-Rust host utilities (`unzip`, `file`, `hash` zero-dep FIPS 180-4 SHA-256, `grep`, `find`).
+- `src/scan.rs` — Port-ROM mismatch scanner (identity, Transsion 4095 backlight props, optical FP props, RRO brightness collisions; zero `aapt2` fallback).
+- `src/patch_apk.rs` — Pure-Rust `resources.arsc` stripper + `zipalign` (`apksigner`/`keytool` only remaining external calls).
 - `src/diag.rs` — Live hardware tests (`test-brightness`, `test-fp`), `archive-fix`, and pure-Rust `strings` search.
 - `src/json.rs` — Minimal dependency-free JSON serializer/parser.
 - `src/progress.rs` — Shared `indicatif` byte bar and spinner builders.
@@ -69,6 +78,29 @@ workspace/x670/
 - **Repack** (default: fast pure-Rust uncompressed; use `--compact` or `-z lz4hc,level=9` via `mkfs.erofs` when fitting tight `super` budgets; pass `extracted/` to batch-repack all partitions):
   ```bash
   opreker repack <workspace>/extracted/<partition | > [--compact | -z lz4hc,level=9] [-o <out.img | out_dir>]
+  ```
+- **Verify EROFS image(s) (pure-Rust `fsck.erofs`, full extent decompression)**:
+  ```bash
+  opreker fsck <partition.img>...
+  ```
+- **Pack `super.img` (pure-Rust LP v10.2, replaces `lpmake`; supports raw & sparse, `copy_file_range()` zero-copy/reflink)**:
+  ```bash
+  opreker pack-super <dir | img...> --device-size <bytes|0xhex> [--group <name:bytes>] [--metadata-size 65536] [--metadata-slots 3] [--virtual-ab] [--include-empty-b] [--sparse] -o <super.img>
+  ```
+- **Pure-Rust APK, DEX, ABX, Fastboot & Host utilities**:
+  ```bash
+  opreker fastboot <devices | getvar <name|all> | flash <part> <img> | reboot [target]>
+  opreker abx2xml <in.xml> [-o <out.xml>]
+  opreker xml2abx <in.xml> -o <out.xml>
+  opreker zipalign [-p] [-P 4|16] [-a 4] <in.apk> <out.apk>
+  opreker cert-info <file.apk> [--der-hex]
+  opreker dex-inject <in.apk> --replace <entry=file>... -o <out.apk>
+  opreker dex <verify | list-classes [pat] | find-refs <str> | class-info <cls>> <file.apk|.jar|.dex>
+  opreker unzip <archive> [-l | <entry>... -o <dir>]
+  opreker file <path>...
+  opreker hash <path>...
+  opreker grep [-i] <pattern> <path>...
+  opreker find <dir> [--name <substr>] [--max-depth <n>]
   ```
 - **Extract single file/dir without full unpack**:
   ```bash
@@ -190,3 +222,4 @@ workspace/x670/
     3. **Transsion `TranVerify`** (`SecurityException: The permission level is not satisfied` on 496 HubCore methods in `com.transsion.thub.core.apex`): patch `TranVerifyKeyManager.verify(Context)` in `classes3.dex` to pass `TranSignUtils.getCertSHA1ByPackageName(context, "android")` instead of `getCertSHA1(context)`, then re-sign with the same debug key (`~/.android/debug.keystore`) and delete stale `oat/`.
 32. **`product/etc/build.prop` overrides `system/build.prop` (incl. `ro.*`)**: `PropertyLoadBootDefaults()` in `init/property_service.cpp` loads all partition props into a `std::map` before committing to shared memory, so later files win (last-write-wins). Match MysticGSI's `--adb-insecure` by setting `ro.adb.secure=0` in `product_a/etc/build.prop` only — do not also edit `system_a/system/build.prop`. X670 is A/B: always flash `product_a` / `system_ext_a` (not `product` / `system_ext`).
 33. **Single-quote inner-class activity names in `adb shell` & verify sub-screens**: use `adb shell 'am start -W -n "com.android.settings/.Settings\$MyDeviceInfoActivity"'` (double quotes expand `$` to empty and silently relaunch `Settings` home). Before declaring a Settings fix done, verify sub-screens (especially `MyDeviceInfoActivity`, `DisplaySettingsActivity`, `SoundSettingsActivity`, `SecurityDashboardActivity`) stay on the same PID with zero `com.android.settings` crashes in `logcat -b crash -d`.
+34. **Use `opreker fsck` instead of plain `fsck.erofs` (and watch `lz4hc` chunk tails)**: plain `fsck.erofs` (without `--extract`) can silently miss corrupt LZ4 extents that `opreker fsck` catches. In `src/lz4hc.rs`, always keep the `PLAIN` fallback as `if consumed <= max_out.min(remain)` (without `&& remain >= max_out`) so incompressible tails `< 4096` bytes never emit two extents inside the same 4 KiB logical cluster.
