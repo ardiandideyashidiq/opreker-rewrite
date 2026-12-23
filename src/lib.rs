@@ -1,5 +1,6 @@
 //! Fast, pure-Rust Android `super.img` and EROFS image unpacker/repacker.
 
+pub mod debloat;
 pub mod erofs;
 pub mod erofs_writer;
 pub mod extract;

@@ -5,6 +5,10 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
+use opreker::debloat::{
+    DebloatConfig, apply_surgical_debloat, apply_surgical_restore, scan_app_targets,
+    select_targets_interactive,
+};
 use opreker::erofs::{is_erofs_image, unpack_erofs};
 use opreker::erofs_writer::repack_erofs_pure;
 use opreker::extract::extract_partitions;
@@ -30,6 +34,25 @@ struct RepackArgs {
     auto_selinux: bool,
 }
 
+struct DebloatArgs {
+    image_path: PathBuf,
+    out_path: Option<PathBuf>,
+    config_path: Option<PathBuf>,
+    in_place: bool,
+    punch_holes: bool,
+    list_only: bool,
+    remove: Vec<String>,
+}
+
+struct RestoreArgs {
+    image_path: PathBuf,
+    out_path: Option<PathBuf>,
+    config_path: Option<PathBuf>,
+    in_place: bool,
+    list_only: bool,
+    apps: Vec<String>,
+}
+
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
@@ -50,8 +73,10 @@ fn run() -> Result<()> {
     match args[0].as_str() {
         "unpack" => cmd_unpack(parse_unpack_args(&args[1..])?),
         "repack" => cmd_repack(parse_repack_args(&args[1..])?),
+        "debloat" => cmd_debloat(parse_debloat_args(&args[1..])?),
+        "restore" => cmd_restore(parse_restore_args(&args[1..])?),
         other => Err(Error::InvalidFormat(format!(
-            "unknown subcommand '{other}' (expected 'unpack' or 'repack')"
+            "unknown subcommand '{other}' (expected 'unpack', 'repack', 'debloat', or 'restore')"
         ))),
     }
 }
@@ -434,6 +459,314 @@ fn parse_repack_args(args: &[String]) -> Result<RepackArgs> {
     })
 }
 
+fn cmd_debloat(cfg: DebloatArgs) -> Result<()> {
+    let scan_start = Instant::now();
+    let (_sb, targets) = scan_app_targets(&cfg.image_path)?;
+    let scan_elapsed = scan_start.elapsed();
+
+    if cfg.list_only {
+        println!(
+            "{} ({} APKs/apps scanned in {:.3}s, sorted by size)",
+            cfg.image_path.display(),
+            targets.len(),
+            scan_elapsed.as_secs_f64()
+        );
+        for t in &targets {
+            println!(
+                "  {:>7.2} MiB disk  {:>7.2} MiB logical  {:>3} files  {}{}",
+                mib(t.disk_bytes),
+                mib(t.logical_bytes),
+                t.file_count,
+                t.path,
+                if t.is_dir { "/" } else { "" }
+            );
+        }
+        return Ok(());
+    }
+
+    let selected_indices = if !cfg.remove.is_empty() {
+        let mut chosen = Vec::new();
+        for wanted in &cfg.remove {
+            let norm = if wanted.starts_with('/') {
+                wanted.trim_end_matches('/').to_string()
+            } else {
+                format!("/{}", wanted.trim_end_matches('/'))
+            };
+            let Some(pos) = targets.iter().position(|t| {
+                t.path == norm || t.entry_name == *wanted
+            }) else {
+                return Err(Error::PartitionNotFound(wanted.clone()));
+            };
+            if !chosen.contains(&pos) {
+                chosen.push(pos);
+            }
+        }
+        chosen
+    } else {
+        match select_targets_interactive(&cfg.image_path, &targets)? {
+            Some(list) => list,
+            None => {
+                println!("Cancelled — no changes made.");
+                return Ok(());
+            }
+        }
+    };
+
+    if selected_indices.is_empty() {
+        println!("Nothing selected — no changes made.");
+        return Ok(());
+    }
+
+    let out_path = cfg.out_path.unwrap_or_else(|| {
+        let stem = cfg
+            .image_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("image");
+        let fname = format!("{stem}_debloated.img");
+        match cfg.image_path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join(fname),
+            _ => PathBuf::from(fname),
+        }
+    });
+
+    let target_img = if cfg.in_place {
+        &cfg.image_path
+    } else {
+        &out_path
+    };
+    let config_path = cfg
+        .config_path
+        .unwrap_or_else(|| DebloatConfig::default_path_for(target_img));
+
+    let report = apply_surgical_debloat(
+        &cfg.image_path,
+        &out_path,
+        &config_path,
+        cfg.in_place,
+        cfg.punch_holes,
+        &targets,
+        &selected_indices,
+    )?;
+
+    println!(
+        "Debloated {} in {:.3}s",
+        report.out_path.display(),
+        report.elapsed.as_secs_f64()
+    );
+    println!(
+        "  Removed {} app(s) ({} inodes) | Saved: {:.2} MiB on-disk ({:.2} MiB logical)",
+        report.removed_apps.len(),
+        report.removed_inodes,
+        mib(report.saved_disk_bytes),
+        mib(report.saved_logical_bytes)
+    );
+    println!("  Tracker saved: {}", report.config_path.display());
+    for app in &report.removed_apps {
+        println!("  - {app}");
+    }
+    Ok(())
+}
+
+fn cmd_restore(cfg: RestoreArgs) -> Result<()> {
+    let config_path = cfg
+        .config_path
+        .unwrap_or_else(|| DebloatConfig::default_path_for(&cfg.image_path));
+
+    if cfg.list_only {
+        let tracker = DebloatConfig::from_json_file(&config_path)?;
+        println!(
+            "{} ({} removed app(s) tracked in {})",
+            cfg.image_path.display(),
+            tracker.removed.len(),
+            config_path.display()
+        );
+        for r in &tracker.removed {
+            println!(
+                "  {:>7.2} MiB disk  {:>7.2} MiB logical  nid={:<10} {}",
+                mib(r.disk_bytes),
+                mib(r.logical_bytes),
+                r.nid,
+                r.path
+            );
+        }
+        return Ok(());
+    }
+
+    let out_path = cfg.out_path.unwrap_or_else(|| {
+        let stem = cfg
+            .image_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("image");
+        let fname = format!("{stem}_restored.img");
+        match cfg.image_path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join(fname),
+            _ => PathBuf::from(fname),
+        }
+    });
+
+    let report = apply_surgical_restore(
+        &cfg.image_path,
+        &out_path,
+        &config_path,
+        cfg.in_place,
+        &cfg.apps,
+    )?;
+
+    println!(
+        "Restored {} in {:.3}s",
+        report.out_path.display(),
+        report.elapsed.as_secs_f64()
+    );
+    println!(
+        "  Restored {} app(s) ({} inodes) | Remaining removed in tracker: {}",
+        report.restored_apps.len(),
+        report.restored_inodes,
+        report.remaining_removed
+    );
+    for app in &report.restored_apps {
+        println!("  + {app}");
+    }
+    Ok(())
+}
+
+fn parse_debloat_args(args: &[String]) -> Result<DebloatArgs> {
+    let mut image_path: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut config_path: Option<PathBuf> = None;
+    let mut in_place = false;
+    let mut punch_holes = false;
+    let mut list_only = false;
+    let mut remove = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_usage();
+                std::process::exit(0);
+            }
+            "-o" | "--out" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| Error::InvalidFormat("missing value for --out".into()))?;
+                out_path = Some(PathBuf::from(val));
+            }
+            "-c" | "--config" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| Error::InvalidFormat("missing value for --config".into()))?;
+                config_path = Some(PathBuf::from(val));
+            }
+            "-r" | "--remove" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| Error::InvalidFormat("missing value for --remove".into()))?;
+                remove.push(val.clone());
+            }
+            "--in-place" => in_place = true,
+            "--punch-holes" => punch_holes = true,
+            "--list" => list_only = true,
+            flag if flag.starts_with('-') => {
+                return Err(Error::InvalidFormat(format!("unknown flag: {flag}")));
+            }
+            positional => {
+                if image_path.is_some() {
+                    return Err(Error::InvalidFormat(format!(
+                        "unexpected extra argument: {positional}"
+                    )));
+                }
+                image_path = Some(PathBuf::from(positional));
+            }
+        }
+        i += 1;
+    }
+
+    let image_path = image_path
+        .ok_or_else(|| Error::InvalidFormat("missing path to EROFS image".into()))?;
+
+    Ok(DebloatArgs {
+        image_path,
+        out_path,
+        config_path,
+        in_place,
+        punch_holes,
+        list_only,
+        remove,
+    })
+}
+
+fn parse_restore_args(args: &[String]) -> Result<RestoreArgs> {
+    let mut image_path: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut config_path: Option<PathBuf> = None;
+    let mut in_place = false;
+    let mut list_only = false;
+    let mut apps = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_usage();
+                std::process::exit(0);
+            }
+            "-o" | "--out" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| Error::InvalidFormat("missing value for --out".into()))?;
+                out_path = Some(PathBuf::from(val));
+            }
+            "-c" | "--config" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| Error::InvalidFormat("missing value for --config".into()))?;
+                config_path = Some(PathBuf::from(val));
+            }
+            "-a" | "--app" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| Error::InvalidFormat("missing value for --app".into()))?;
+                apps.push(val.clone());
+            }
+            "--in-place" => in_place = true,
+            "--list" => list_only = true,
+            "--all" => apps.clear(),
+            flag if flag.starts_with('-') => {
+                return Err(Error::InvalidFormat(format!("unknown flag: {flag}")));
+            }
+            positional => {
+                if image_path.is_some() {
+                    return Err(Error::InvalidFormat(format!(
+                        "unexpected extra argument: {positional}"
+                    )));
+                }
+                image_path = Some(PathBuf::from(positional));
+            }
+        }
+        i += 1;
+    }
+
+    let image_path = image_path
+        .ok_or_else(|| Error::InvalidFormat("missing path to EROFS image".into()))?;
+
+    Ok(RestoreArgs {
+        image_path,
+        out_path,
+        config_path,
+        in_place,
+        list_only,
+        apps,
+    })
+}
+
 fn auto_jobs() -> usize {
     std::thread::available_parallelism()
         .map(usize::from)
@@ -459,6 +792,8 @@ fn print_usage() {
          Usage:\n\
            opreker unpack <super.img | partition.img | dir> [options]\n\
            opreker repack <unpacked_dir> [options]\n\
+           opreker debloat <partition.img> [options]\n\
+           opreker restore <partition.img> [options]\n\
          \n\
          Unpack options:\n\
            -o, --out <dir>          Output directory\n\
@@ -471,6 +806,21 @@ fn print_usage() {
            -o, --out <file.img>     Output EROFS image path\n\
            -z, --compressor <expr>  Default: pure-rust uncompressed; pass e.g. lz4hc,level=9 to use mkfs.erofs\n\
            -j, --jobs <n>           Worker threads when using mkfs.erofs (default: auto)\n\
-               --no-auto-selinux    Skip auto SELinux labeling on newly added files"
+               --no-auto-selinux    Skip auto SELinux labeling on newly added files\n\
+         \n\
+         Debloat options:\n\
+           -o, --out <file.img>     Output image path (default: <stem>_debloated.img)\n\
+           -c, --config <file.json> Tracker JSON path (default: <target_stem>.debloat.json)\n\
+               --in-place           Modify the image file in place (instant, < 5 ms)\n\
+               --punch-holes        Reclaim freed uncompressed blocks via fallocate (disables restore)\n\
+           -r, --remove <app|path>  Remove app directory non-interactively (repeatable)\n\
+               --list               List APK app directories sorted by size without modifying\n\
+         \n\
+         Restore options:\n\
+           -o, --out <file.img>     Output image path (default: <stem>_restored.img)\n\
+           -c, --config <file.json> Tracker JSON path (default: <stem>.debloat.json)\n\
+               --in-place           Restore directly in place (instant, < 5 ms)\n\
+           -a, --app <app|path>     Restore only the named app(s) (repeatable; default: all)\n\
+               --list               Show removed apps tracked in config without modifying"
     );
 }

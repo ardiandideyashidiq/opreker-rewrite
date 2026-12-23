@@ -628,7 +628,7 @@ fn parse_uuid(s: &str) -> [u8; 16] {
 }
 
 /// Raw CRC32C (Castagnoli) without final inversion, matching EROFS `erofs_crc32c`.
-fn crc32c_raw(data: &[u8]) -> u32 {
+pub(crate) fn crc32c_raw(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &byte in data {
         crc ^= u32::from(byte);

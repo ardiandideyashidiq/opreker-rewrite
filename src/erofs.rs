@@ -39,6 +39,7 @@ const S_IFLNK: u32 = 0o120000;
 pub struct ErofsSuperblock {
     pub block_size: u32,
     pub blocks: u32,
+    pub inos: u64,
     pub root_nid: u64,
     pub meta_blkaddr: u32,
     pub xattr_blkaddr: u32,
@@ -249,6 +250,7 @@ impl ImageMeta {
         let superblock = ErofsSuperblock {
             block_size: sb_obj.get("block_size").and_then(JsonValue::as_u64).unwrap_or(4096) as u32,
             blocks: sb_obj.get("blocks").and_then(JsonValue::as_u64).unwrap_or(0) as u32,
+            inos: 0,
             root_nid: 0,
             meta_blkaddr: 0,
             xattr_blkaddr: 0,
@@ -323,7 +325,7 @@ impl ImageMeta {
     }
 }
 
-fn read_superblock(file: &File) -> Result<ErofsSuperblock> {
+pub(crate) fn read_superblock(file: &File) -> Result<ErofsSuperblock> {
     let mut sb = [0u8; 128];
     file.read_exact_at(&mut sb, EROFS_SUPER_OFFSET)?;
     let magic = u32_le(&sb, 0);
@@ -339,6 +341,7 @@ fn read_superblock(file: &File) -> Result<ErofsSuperblock> {
         .checked_shl(u32::from(blkszbits))
         .ok_or_else(|| Error::InvalidFormat("invalid EROFS blkszbits".into()))?;
     let root_nid = u64::from(u16_le(&sb, 14));
+    let inos = u64_le(&sb, 16);
     let build_time = u64_le(&sb, 24);
     let blocks = u32_le(&sb, 36);
     let meta_blkaddr = u32_le(&sb, 40);
@@ -352,6 +355,7 @@ fn read_superblock(file: &File) -> Result<ErofsSuperblock> {
     Ok(ErofsSuperblock {
         block_size,
         blocks,
+        inos,
         root_nid,
         meta_blkaddr,
         xattr_blkaddr,
@@ -363,20 +367,22 @@ fn read_superblock(file: &File) -> Result<ErofsSuperblock> {
     })
 }
 
-struct ParsedInode {
-    layout: u16,
-    inode_size: u64,
-    mode: u32,
-    size: u64,
-    raw_blkaddr: u32,
-    uid: u32,
-    gid: u32,
-    mtime: u64,
-    xattr_icount: u16,
-    xattr_size: u64,
+pub(crate) struct ParsedInode {
+    pub(crate) ver: u16,
+    pub(crate) layout: u16,
+    pub(crate) inode_size: u64,
+    pub(crate) mode: u32,
+    pub(crate) nlink: u32,
+    pub(crate) size: u64,
+    pub(crate) raw_blkaddr: u32,
+    pub(crate) uid: u32,
+    pub(crate) gid: u32,
+    pub(crate) mtime: u64,
+    pub(crate) xattr_icount: u16,
+    pub(crate) xattr_size: u64,
 }
 
-fn read_inode(file: &File, sb: &ErofsSuperblock, nid: u64) -> Result<(u64, ParsedInode)> {
+pub(crate) fn read_inode(file: &File, sb: &ErofsSuperblock, nid: u64) -> Result<(u64, ParsedInode)> {
     let off = u64::from(sb.meta_blkaddr) * u64::from(sb.block_size) + nid * 32;
     let mut buf = [0u8; 64];
     file.read_exact_at(&mut buf[..32], off)?;
@@ -388,14 +394,17 @@ fn read_inode(file: &File, sb: &ErofsSuperblock, nid: u64) -> Result<(u64, Parse
     let mode = u32::from(u16_le(&buf, 4));
 
     let parsed = if ver == EROFS_INODE_LAYOUT_COMPACT {
+        let nlink = u32::from(u16_le(&buf, 6));
         let size = u64::from(u32_le(&buf, 8));
         let raw_blkaddr = u32_le(&buf, 16);
         let uid = u32::from(u16_le(&buf, 24));
         let gid = u32::from(u16_le(&buf, 26));
         ParsedInode {
+            ver,
             layout,
             inode_size: 32,
             mode,
+            nlink,
             size,
             raw_blkaddr,
             uid,
@@ -411,10 +420,13 @@ fn read_inode(file: &File, sb: &ErofsSuperblock, nid: u64) -> Result<(u64, Parse
         let uid = u32_le(&buf, 24);
         let gid = u32_le(&buf, 28);
         let mtime = u64_le(&buf, 32);
+        let nlink = u32_le(&buf, 44);
         ParsedInode {
+            ver,
             layout,
             inode_size: 64,
             mode,
+            nlink,
             size,
             raw_blkaddr,
             uid,
@@ -529,7 +541,7 @@ fn xattr_prefix(idx: u8) -> &'static str {
     }
 }
 
-fn read_dir_entries(
+pub(crate) fn read_dir_entries(
     file: &File,
     sb: &ErofsSuperblock,
     inode_off: u64,
