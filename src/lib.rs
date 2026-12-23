@@ -1,11 +1,10 @@
-//! Fast, pure-Rust Android `super.img` unpacker.
-//!
-//! Parses Android sparse images and Logical Partition (LP) metadata directly
-//! without materializing an intermediate raw `super.img`, then extracts
-//! logical partitions in parallel.
+//! Fast, pure-Rust Android `super.img` and EROFS image unpacker/repacker.
 
+pub mod erofs;
 pub mod extract;
+pub mod json;
 pub mod lp;
+pub mod repack;
 pub mod sparse;
 
 use std::fmt;
