@@ -9,7 +9,7 @@ use opreker::debloat::{
     DebloatConfig, apply_surgical_debloat, apply_surgical_restore, scan_app_targets,
     select_targets_interactive,
 };
-use opreker::erofs::{is_erofs_image, unpack_erofs};
+use opreker::erofs::{dump_erofs_path, is_erofs_image, unpack_erofs};
 use opreker::erofs_writer::repack_erofs_pure;
 use opreker::extract::extract_partitions;
 use opreker::lp::{LpMetadata, LpPartition};
@@ -42,10 +42,15 @@ struct DebloatArgs {
     image_path: PathBuf,
     out_path: Option<PathBuf>,
     config_path: Option<PathBuf>,
-    in_place: bool,
     punch_holes: bool,
     list_only: bool,
     remove: Vec<String>,
+}
+
+struct DumpArgs {
+    image_path: PathBuf,
+    paths: Vec<String>,
+    out_dir: Option<PathBuf>,
 }
 
 struct RestoreArgs {
@@ -95,8 +100,9 @@ fn run() -> Result<()> {
         "debloat" => cmd_debloat(parse_debloat_args(&args[1..])?),
         "restore" => cmd_restore(parse_restore_args(&args[1..])?),
         "prop" => cmd_prop(parse_prop_args(&args[1..])?),
+        "dump" | "--dump" => cmd_dump(parse_dump_args(&args[1..])?),
         other => Err(Error::InvalidFormat(format!(
-            "unknown subcommand '{other}' (expected 'unpack', 'repack', 'debloat', 'restore', or 'prop')"
+            "unknown subcommand '{other}' (expected 'unpack', 'repack', 'debloat', 'restore', 'prop', or '--dump')"
         ))),
     }
 }
@@ -537,20 +543,10 @@ fn cmd_debloat(cfg: DebloatArgs) -> Result<()> {
         return Ok(());
     }
 
-    let out_path = cfg.out_path.unwrap_or_else(|| {
-        let stem = cfg
-            .image_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("image");
-        let fname = format!("{stem}_debloated.img");
-        match cfg.image_path.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => parent.join(fname),
-            _ => PathBuf::from(fname),
-        }
-    });
-
-    let target_img = if cfg.in_place {
+    // Default: replace image in place (same filename) unless -o/--out is specified.
+    let in_place = cfg.out_path.is_none();
+    let out_path = cfg.out_path.clone().unwrap_or_else(|| cfg.image_path.clone());
+    let target_img = if in_place {
         &cfg.image_path
     } else {
         &out_path
@@ -559,11 +555,22 @@ fn cmd_debloat(cfg: DebloatArgs) -> Result<()> {
         .config_path
         .unwrap_or_else(|| DebloatConfig::default_path_for(target_img));
 
+    let img_stem = cfg
+        .image_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("partition");
+    let backup_root = match cfg.image_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join("debloated").join(img_stem),
+        _ => PathBuf::from("debloated").join(img_stem),
+    };
+
     let report = apply_surgical_debloat(
         &cfg.image_path,
         &out_path,
         &config_path,
-        cfg.in_place,
+        &backup_root,
+        in_place,
         cfg.punch_holes,
         &targets,
         &selected_indices,
@@ -581,11 +588,85 @@ fn cmd_debloat(cfg: DebloatArgs) -> Result<()> {
         mib(report.saved_disk_bytes),
         mib(report.saved_logical_bytes)
     );
+    println!("  Backup saved: {}", report.backup_root.display());
     println!("  Tracker saved: {}", report.config_path.display());
     for app in &report.removed_apps {
         println!("  - {app}");
     }
     Ok(())
+}
+
+fn cmd_dump(cfg: DumpArgs) -> Result<()> {
+    let start = Instant::now();
+    let img_stem = cfg
+        .image_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("dumped");
+    let out_dir = cfg.out_dir.unwrap_or_else(|| match cfg.image_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(format!("{img_stem}_dump")),
+        _ => PathBuf::from(format!("{img_stem}_dump")),
+    });
+
+    for path in &cfg.paths {
+        let extracted = dump_erofs_path(&cfg.image_path, path, &out_dir)?;
+        println!("  {} -> {}", path, extracted.display());
+    }
+    println!(
+        "Dumped {} path(s) from {} in {:.3}s",
+        cfg.paths.len(),
+        cfg.image_path.display(),
+        start.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
+fn parse_dump_args(args: &[String]) -> Result<DumpArgs> {
+    let mut image_path: Option<PathBuf> = None;
+    let mut out_dir: Option<PathBuf> = None;
+    let mut paths = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_usage();
+                std::process::exit(0);
+            }
+            "-o" | "--out" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| Error::InvalidFormat("missing value for --out".into()))?;
+                out_dir = Some(PathBuf::from(val));
+            }
+            flag if flag.starts_with('-') => {
+                return Err(Error::InvalidFormat(format!("unknown flag: {flag}")));
+            }
+            positional => {
+                if image_path.is_none() {
+                    image_path = Some(PathBuf::from(positional));
+                } else {
+                    paths.push(positional.to_string());
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let image_path = image_path
+        .ok_or_else(|| Error::InvalidFormat("missing path to EROFS image".into()))?;
+    if paths.is_empty() {
+        return Err(Error::InvalidFormat(
+            "missing file/directory path(s) to dump".into(),
+        ));
+    }
+
+    Ok(DumpArgs {
+        image_path,
+        paths,
+        out_dir,
+    })
 }
 
 fn cmd_restore(cfg: RestoreArgs) -> Result<()> {
@@ -655,7 +736,6 @@ fn parse_debloat_args(args: &[String]) -> Result<DebloatArgs> {
     let mut image_path: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
     let mut config_path: Option<PathBuf> = None;
-    let mut in_place = false;
     let mut punch_holes = false;
     let mut list_only = false;
     let mut remove = Vec::new();
@@ -688,7 +768,7 @@ fn parse_debloat_args(args: &[String]) -> Result<DebloatArgs> {
                     .ok_or_else(|| Error::InvalidFormat("missing value for --remove".into()))?;
                 remove.push(val.clone());
             }
-            "--in-place" => in_place = true,
+            "--in-place" => {} // now the default
             "--punch-holes" => punch_holes = true,
             "--list" => list_only = true,
             flag if flag.starts_with('-') => {
@@ -713,7 +793,6 @@ fn parse_debloat_args(args: &[String]) -> Result<DebloatArgs> {
         image_path,
         out_path,
         config_path,
-        in_place,
         punch_holes,
         list_only,
         remove,
@@ -1050,6 +1129,7 @@ fn print_usage() {
            opreker debloat <partition.img> [options]\n\
            opreker restore <partition.img> [options]\n\
            opreker prop [options] <partition.img>\n\
+           opreker --dump <partition.img> <path>... [-o <dir>]\n\
          \n\
          Unpack options:\n\
            -o, --out <dir>          Output directory\n\
@@ -1065,9 +1145,8 @@ fn print_usage() {
                --no-auto-selinux    Skip auto SELinux labeling on newly added files\n\
          \n\
          Debloat options:\n\
-           -o, --out <file.img>     Output image path (default: <stem>_debloated.img)\n\
-           -c, --config <file.json> Tracker JSON path (default: <target_stem>.debloat.json)\n\
-               --in-place           Modify the image file in place (instant, < 5 ms)\n\
+           -o, --out <file.img>     Write to a different path (default: replace image in place)\n\
+           -c, --config <file.json> Tracker JSON path (default: <stem>.debloat.json)\n\
                --punch-holes        Reclaim freed uncompressed blocks via fallocate (disables restore)\n\
            -r, --remove <app|path>  Remove app directory non-interactively (repeatable)\n\
                --list               List APK app directories sorted by size without modifying\n\
@@ -1090,6 +1169,9 @@ fn print_usage() {
                --remove <key|text>  Remove matching line(s) (repeatable)\n\
            -i, --edit               Open in $VISUAL/$EDITOR/nano/vi (default when no flags)\n\
            -o, --out <file.img>     Output image path (default: <stem>_prop.img)\n\
-               --in-place           Surgically write changes in place (instant, < 5 ms)"
+               --in-place           Surgically write changes in place (instant, < 5 ms)\n\
+         \n\
+         Dump options:\n\
+           -o, --out <dir>          Output directory (default: <stem>_dump)"
     );
 }

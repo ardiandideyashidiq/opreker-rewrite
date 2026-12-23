@@ -14,7 +14,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::erofs::{
-    EROFS_SUPER_OFFSET, ErofsSuperblock, ParsedInode, read_dir_entries, read_inode, read_superblock,
+    EROFS_SUPER_OFFSET, ErofsSuperblock, ParsedInode, dump_erofs_path, read_dir_entries,
+    read_inode, read_superblock,
 };
 use crate::erofs_writer::crc32c_raw;
 use crate::json::JsonValue;
@@ -59,6 +60,7 @@ pub struct AppTarget {
 pub struct DebloatReport {
     pub out_path: PathBuf,
     pub config_path: PathBuf,
+    pub backup_root: PathBuf,
     pub removed_apps: Vec<String>,
     pub removed_inodes: usize,
     pub saved_logical_bytes: u64,
@@ -371,13 +373,16 @@ pub fn select_targets_interactive(
 
 /// Surgically unlink `selected_indices` from an EROFS image without unpacking or recompressing.
 ///
-/// Rewrites only the affected parent directory entries (`i_size`, `i_nlink`, dirent block/inline tail),
-/// decrements `sb.inos`, recomputes `sb_csum` CRC32C, records removed NIDs into `config_path`
-/// for lossless instant restore, and optionally punches sparse holes on freed uncompressed blocks.
+/// Extracts each removed app/directory into `<backup_root>/<path>`, rewrites only the affected
+/// parent directory entries (`i_size`, `i_nlink`, dirent block/inline tail), decrements `sb.inos`,
+/// recomputes `sb_csum` CRC32C, records removed NIDs into `config_path` for lossless instant
+/// restore, and optionally punches sparse holes on freed uncompressed blocks.
+#[allow(clippy::too_many_arguments)]
 pub fn apply_surgical_debloat(
     src_path: &Path,
     out_path: &Path,
     config_path: &Path,
+    backup_root: &Path,
     in_place: bool,
     punch_holes: bool,
     all_targets: &[AppTarget],
@@ -385,6 +390,15 @@ pub fn apply_surgical_debloat(
 ) -> Result<DebloatReport> {
     let start = Instant::now();
     let target_file_path = if in_place { src_path } else { out_path };
+
+    // Backup selected app directories/APKs into `debloated/<partition>/<path>` before unlinking.
+    if !selected_indices.is_empty() {
+        fs::create_dir_all(backup_root)?;
+        for &idx in selected_indices {
+            let t = &all_targets[idx];
+            dump_erofs_path(src_path, &t.path, backup_root)?;
+        }
+    }
 
     if !in_place {
         if let Some(parent) = out_path.parent()
@@ -516,6 +530,7 @@ pub fn apply_surgical_debloat(
     Ok(DebloatReport {
         out_path: target_file_path.to_path_buf(),
         config_path: config_path.to_path_buf(),
+        backup_root: backup_root.to_path_buf(),
         removed_apps,
         removed_inodes,
         saved_logical_bytes,

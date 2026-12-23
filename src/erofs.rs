@@ -171,6 +171,42 @@ pub fn unpack_erofs(image_path: &Path, out_dir: &Path) -> Result<ErofsUnpackRepo
     })
 }
 
+/// Extract a single file or directory `logical_path` from an EROFS image into `out_dir`
+/// without unpacking the whole image.
+pub fn dump_erofs_path(image_path: &Path, logical_path: &str, out_dir: &Path) -> Result<PathBuf> {
+    let norm = if logical_path.starts_with('/') {
+        logical_path.to_string()
+    } else {
+        format!("/{logical_path}")
+    };
+    let rel = norm.trim_start_matches('/');
+    let dest = out_dir.join(rel);
+    if let Some(parent) = dest.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+
+    let status = Command::new("fsck.erofs")
+        .arg("--no-preserve-owner")
+        .arg("--overwrite")
+        .arg("-d0")
+        .arg(format!("--path={norm}"))
+        .arg(format!("--extract={}", dest.display()))
+        .arg(image_path)
+        .status()
+        .map_err(|err| Error::InvalidFormat(format!("failed to run fsck.erofs: {err}")))?;
+
+    if !status.success() {
+        return Err(Error::InvalidFormat(format!(
+            "failed to extract '{norm}' from {} (fsck.erofs status {status})",
+            image_path.display()
+        )));
+    }
+
+    Ok(dest)
+}
+
 impl ImageMeta {
     pub fn to_json(&self) -> JsonValue {
         let mut sb_obj = BTreeMap::new();
