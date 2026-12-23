@@ -488,6 +488,95 @@ pub(crate) struct ParsedInode {
     pub(crate) xattr_size: u64,
 }
 
+/// Decompress a `FLAT_COMPRESSION_LEGACY` (layout `1`) LZ4/LZ4HC EROFS file directly in pure Rust.
+/// Returns `Ok(None)` when the layout is not legacy or uses non-LZ4 compression so callers can
+/// fall back to `dump.erofs` / `fsck.erofs`.
+pub(crate) fn read_compressed_file_lz4(
+    file: &File,
+    sb: &ErofsSuperblock,
+    inode_off: u64,
+    inode: &ParsedInode,
+) -> Result<Option<Vec<u8>>> {
+    const EROFS_INODE_FLAT_COMPRESSION_LEGACY: u16 = 1;
+    const Z_EROFS_LCLUSTER_TYPE_PLAIN: u16 = 0;
+    const Z_EROFS_LCLUSTER_TYPE_HEAD1: u16 = 1;
+    const Z_EROFS_LCLUSTER_TYPE_NONHEAD: u16 = 2;
+
+    if inode.layout != EROFS_INODE_FLAT_COMPRESSION_LEGACY {
+        return Ok(None);
+    }
+    let blksz = u64::from(sb.block_size);
+    let lcluster_size = sb.block_size as usize;
+    let n_lclusters = inode.size.div_ceil(blksz) as usize;
+    if n_lclusters == 0 {
+        return Ok(Some(Vec::new()));
+    }
+
+    // Legacy map header sits immediately after inode + xattrs, 8-byte aligned.
+    let map_off = (inode_off + inode.inode_size + inode.xattr_size + 7) & !7;
+    let mut hdr = [0u8; 8];
+    file.read_exact_at(&mut hdr, map_off)?;
+    let advise = u16::from_le_bytes([hdr[4], hdr[5]]);
+    let algo_type = hdr[6];
+    // Algorithm 0 = LZ4/LZ4HC (head1); skip legacy/unsupported algorithms or big pclusters (>1 block).
+    let algo_head1 = algo_type & 0x0f;
+    let h_clusterbits = (hdr[7] & 0x07) as u32;
+    if algo_head1 != 0 || advise & 0x0001 != 0 || h_clusterbits != 0 {
+        return Ok(None);
+    }
+
+    let mut idxs = vec![0u8; n_lclusters * 8];
+    file.read_exact_at(&mut idxs, map_off + 8)?;
+
+    let mut out = Vec::with_capacity(inode.size as usize);
+    let mut comp_buf = vec![0u8; lcluster_size];
+    let mut decomp_buf = vec![0u8; lcluster_size * 2];
+
+    for i in 0..n_lclusters {
+        let base = i * 8;
+        let di_advise = u16::from_le_bytes([idxs[base], idxs[base + 1]]);
+        let ltype = di_advise & 0x0003;
+        let di_clusterofs = u16::from_le_bytes([idxs[base + 2], idxs[base + 3]]) as usize;
+        let di_blkaddr = u32::from_le_bytes([
+            idxs[base + 4],
+            idxs[base + 5],
+            idxs[base + 6],
+            idxs[base + 7],
+        ]);
+
+        if ltype == Z_EROFS_LCLUSTER_TYPE_PLAIN {
+            file.read_exact_at(&mut comp_buf, u64::from(di_blkaddr) * blksz)?;
+            out.extend_from_slice(&comp_buf);
+        } else if ltype == Z_EROFS_LCLUSTER_TYPE_HEAD1 {
+            file.read_exact_at(&mut comp_buf, u64::from(di_blkaddr) * blksz)?;
+            let src = strip_lz4_leading_zeros(&comp_buf);
+            let Ok(written) = lz4_flex::block::decompress_into(src, &mut decomp_buf) else {
+                return Ok(None);
+            };
+            let take_end = written.min(decomp_buf.len());
+            if di_clusterofs < take_end {
+                out.extend_from_slice(&decomp_buf[di_clusterofs..take_end]);
+            }
+        } else if ltype == Z_EROFS_LCLUSTER_TYPE_NONHEAD {
+            // Covered by the preceding HEAD1 pcluster's decompressed bytes.
+            continue;
+        } else {
+            return Ok(None);
+        }
+    }
+
+    if out.len() < inode.size as usize {
+        return Ok(None);
+    }
+    out.truncate(inode.size as usize);
+    Ok(Some(out))
+}
+
+fn strip_lz4_leading_zeros(block: &[u8]) -> &[u8] {
+    let first_nz = block.iter().position(|&b| b != 0).unwrap_or(block.len());
+    &block[first_nz..]
+}
+
 pub(crate) fn read_inode(file: &File, sb: &ErofsSuperblock, nid: u64) -> Result<(u64, ParsedInode)> {
     let off = u64::from(sb.meta_blkaddr) * u64::from(sb.block_size) + nid * 32;
     let mut buf = [0u8; 64];

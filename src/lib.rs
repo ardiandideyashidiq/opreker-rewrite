@@ -1,6 +1,7 @@
 //! Fast, pure-Rust Android `super.img` and EROFS image unpacker/repacker.
 
 pub mod adb;
+pub mod apk_meta;
 pub mod debloat;
 pub mod diag;
 pub mod erofs;
@@ -54,3 +55,19 @@ impl From<io::Error> for Error {
 
 /// Convenience result alias for `opreker`.
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// Locate an executable by name in `PATH` without spawning `which`.
+pub fn find_in_path(tool: &str) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let cand = dir.join(tool);
+        if let Ok(meta) = std::fs::metadata(&cand)
+            && meta.is_file()
+            && meta.permissions().mode() & 0o111 != 0
+        {
+            return Some(cand);
+        }
+    }
+    None
+}

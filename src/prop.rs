@@ -100,20 +100,28 @@ pub fn read_prop_content(image_path: &Path, prop: &PropFile) -> Result<String> {
             buf
         }
         _ => {
-            // Compressed EROFS file: extract only this single file via dump.erofs --cat.
-            let output = Command::new("dump.erofs")
-                .arg(format!("--path={}", prop.path))
-                .arg("--cat")
-                .arg(image_path)
-                .output()
-                .map_err(|err| Error::InvalidFormat(format!("failed to run dump.erofs: {err}")))?;
-            if !output.status.success() {
-                return Err(Error::InvalidFormat(format!(
-                    "dump.erofs failed reading {} (status {})",
-                    prop.path, output.status
-                )));
+            // Try pure-Rust LZ4 decompression first; fall back to dump.erofs for compact/non-LZ4.
+            if let Ok(Some(decompressed)) =
+                crate::erofs::read_compressed_file_lz4(&file, &sb, off, &inode)
+            {
+                decompressed
+            } else {
+                let output = Command::new("dump.erofs")
+                    .arg(format!("--path={}", prop.path))
+                    .arg("--cat")
+                    .arg(image_path)
+                    .output()
+                    .map_err(|err| {
+                        Error::InvalidFormat(format!("failed to run dump.erofs: {err}"))
+                    })?;
+                if !output.status.success() {
+                    return Err(Error::InvalidFormat(format!(
+                        "dump.erofs failed reading {} (status {})",
+                        prop.path, output.status
+                    )));
+                }
+                output.stdout
             }
-            output.stdout
         }
     };
 
@@ -415,12 +423,7 @@ fn pick_editor() -> String {
         }
     }
     for candidate in ["nano", "vi"] {
-        if Command::new("which")
-            .arg(candidate)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-        {
+        if crate::find_in_path(candidate).is_some() {
             return candidate.into();
         }
     }

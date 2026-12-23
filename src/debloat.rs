@@ -391,7 +391,7 @@ pub fn scan_extracted_targets(dir: &Path) -> Result<(PathBuf, Vec<AppTarget>)> {
     let candidates: Vec<RawCandidate> = grouped.into_values().collect();
     let cache_path = workspace.join("config").join("debloat_labels.json");
     let mut cache = load_label_cache(&cache_path);
-    let has_aapt2 = Command::new("aapt2").arg("version").output().is_ok();
+    let has_aapt2 = true; // pure-Rust apk_meta reader (falls back to aapt2 only if needed)
 
     let jobs = std::thread::available_parallelism()
         .map(usize::from)
@@ -638,6 +638,11 @@ fn dir_stats_fs(dir: &Path) -> (usize, u64) {
 }
 
 fn extract_apk_badging(apk: &Path) -> (String, String) {
+    if let Some((pkg, label)) = crate::apk_meta::read_apk_badging(apk)
+        && (!pkg.is_empty() || !label.is_empty())
+    {
+        return (pkg, label);
+    }
     let Ok(out) = Command::new("aapt2")
         .args(["dump", "badging"])
         .arg(apk)

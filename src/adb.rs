@@ -7,6 +7,7 @@ use std::process::{Command, Output};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use adb_client::ADBDeviceExt;
 use tracing::info;
 
 use crate::progress::spinner;
@@ -24,7 +25,7 @@ pub struct DeviceStatus {
     pub backlight_max: String,
 }
 
-/// Run an `adb` command and return its stdout trimmed, failing on non-zero status.
+/// Run an `adb` CLI command (used only as fallback when pure-Rust `adb_client` cannot connect).
 pub fn run_adb(args: &[&str]) -> Result<String> {
     let output = Command::new("adb")
         .args(args)
@@ -33,9 +34,35 @@ pub fn run_adb(args: &[&str]) -> Result<String> {
     check_output("adb", output)
 }
 
-/// Run a shell command on the device via `adb shell`.
+/// Run a shell command on the device via pure-Rust `adb_client` (falls back to `adb` CLI).
 pub fn adb_shell(cmd: &str) -> Result<String> {
+    if let Ok(device) = adb_client::server::ADBServer::default().get_device() {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        if let Ok(status) = device.shell_command(cmd, Some(&mut stdout), Some(&mut stderr)) {
+            if matches!(status, None | Some(0)) {
+                return Ok(String::from_utf8_lossy(&stdout).trim().to_string());
+            }
+            let err_text = String::from_utf8_lossy(&stderr).trim().to_string();
+            return Err(Error::InvalidFormat(format!(
+                "adb shell failed ({status:?}): {err_text}"
+            )));
+        }
+    }
     run_adb(&["shell", cmd])
+}
+
+/// Push a local file to a remote device path via pure-Rust `adb_client` (falls back to `adb` CLI).
+pub fn adb_push(local_path: &Path, remote_path: &str) -> Result<()> {
+    if let Ok(device) = adb_client::server::ADBServer::default().get_device()
+        && let Ok(mut file) = fs::File::open(local_path)
+        && device.push(&mut file, remote_path).is_ok()
+    {
+        return Ok(());
+    }
+    let local_str = local_path.to_string_lossy();
+    run_adb(&["push", local_str.as_ref(), remote_path])?;
+    Ok(())
 }
 
 /// Query device identity, root UID/context, and backlight sysfs state.
@@ -78,8 +105,7 @@ pub fn bind_mount_file(local_path: &Path, remote_target: &str) -> Result<()> {
     let stage = format!("/data/local/tmp/opreker_{fname}");
 
     let pb = spinner(&format!("pushing and bind-mounting {remote_target}"));
-    let local_str = local_path.to_string_lossy();
-    run_adb(&["push", local_str.as_ref(), &stage])?;
+    adb_push(local_path, &stage)?;
 
     let script = format!(
         "chown root:root '{stage}' && \

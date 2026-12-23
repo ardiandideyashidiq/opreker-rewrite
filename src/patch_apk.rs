@@ -233,13 +233,8 @@ fn extract_name_attr(trimmed: &str) -> Option<&str> {
 }
 
 fn find_sdk_tool(tool: &str) -> Result<PathBuf> {
-    if let Ok(out) = Command::new("which").arg(tool).output()
-        && out.status.success()
-    {
-        let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !p.is_empty() {
-            return Ok(PathBuf::from(p));
-        }
+    if let Some(p) = crate::find_in_path(tool) {
+        return Ok(p);
     }
 
     if let Ok(home) = env::var("HOME") {
