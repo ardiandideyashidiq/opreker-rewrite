@@ -479,11 +479,11 @@ mod tests {
 
     #[test]
     fn decode_x670_system_build_prop_matches_dump_erofs() {
-        let img = Path::new("/home/rd/Projects/android/opreker/workspace/x670/system_a.img");
+        let img = Path::new(env!("CARGO_MANIFEST_DIR")).join("workspace/x670/system_a.img");
         if !img.is_file() {
             return;
         }
-        let file = File::open(img).unwrap();
+        let file = File::open(&img).unwrap();
         let sb = read_superblock(&file).unwrap();
         let (off, inode) = read_inode(&file, &sb, 659).unwrap();
         let data = read_compressed_file(&file, &sb, off, &inode).unwrap();
@@ -494,11 +494,11 @@ mod tests {
 
     #[test]
     fn decode_x670_large_compressed_files_exact_match() {
-        let img = Path::new("/home/rd/Projects/android/opreker/workspace/x670/system_a.img");
+        let img = Path::new(env!("CARGO_MANIFEST_DIR")).join("workspace/x670/system_a.img");
         if !img.is_file() {
             return;
         }
-        let file = File::open(img).unwrap();
+        let file = File::open(&img).unwrap();
         let sb = read_superblock(&file).unwrap();
         for (nid, expected_path) in [
             (659u64, "/system/build.prop"),
@@ -510,7 +510,7 @@ mod tests {
             let want = std::process::Command::new("dump.erofs")
                 .arg(format!("--path={expected_path}"))
                 .arg("--cat")
-                .arg(img)
+                .arg(&img)
                 .output()
                 .unwrap();
             assert!(want.status.success(), "dump.erofs failed for {expected_path}");

@@ -10,6 +10,7 @@ pub mod erofs_zmap;
 pub mod extract;
 pub mod json;
 pub mod lp;
+pub mod lz4hc;
 pub mod merge;
 pub mod patch_apk;
 pub mod progress;

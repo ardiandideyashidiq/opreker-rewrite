@@ -341,6 +341,10 @@ fn repack_erofs_inner(
     };
 
     // Pre-compress all Layout 1 files in parallel batches via rayon (bounded RAM, all cores busy).
+    let use_hc = opts
+        .compressor
+        .as_deref()
+        .is_some_and(|c| c.starts_with("lz4hc"));
     let comp_indices: Vec<usize> = planned
         .iter()
         .enumerate()
@@ -358,10 +362,13 @@ fn repack_erofs_inner(
                 let done: Result<Vec<(usize, CompressedFileData)>> = pool_ref.install(|| {
                     batch
                         .par_iter()
-                        .map(|(i, p)| {
-                            let bytes = fs::read(p)?;
-                            Ok((*i, compress_file_vle_lz4(&bytes)))
-                        })
+                        .map_init(
+                            || (use_hc.then(|| crate::lz4hc::Lz4HcState::new(96)), vec![0u8; 32 * 1024 + 512]),
+                            |(hc_state, tmp), (i, p)| {
+                                let bytes = fs::read(p)?;
+                                Ok((*i, compress_file_vle_lz4(&bytes, hc_state.as_mut(), tmp)))
+                            },
+                        )
                         .collect()
                 });
                 for (i, d) in done? {
@@ -375,10 +382,13 @@ fn repack_erofs_inner(
             let done: Result<Vec<(usize, CompressedFileData)>> = pool_ref.install(|| {
                 batch
                     .par_iter()
-                    .map(|(i, p)| {
-                        let bytes = fs::read(p)?;
-                        Ok((*i, compress_file_vle_lz4(&bytes)))
-                    })
+                    .map_init(
+                        || (use_hc.then(|| crate::lz4hc::Lz4HcState::new(96)), vec![0u8; 32 * 1024 + 512]),
+                        |(hc_state, tmp), (i, p)| {
+                            let bytes = fs::read(p)?;
+                            Ok((*i, compress_file_vle_lz4(&bytes, hc_state.as_mut(), tmp)))
+                        },
+                    )
                     .collect()
             });
             for (i, d) in done? {
@@ -547,13 +557,48 @@ struct CompressedFileData {
 }
 
 /// Compress a file into variable-length input extents packed into fixed 4 KiB LZ4 `lz4_0padding`
-/// physical blocks (pclusters). Falls back to `PLAIN` for incompressible 4 KiB chunks.
-fn compress_file_vle_lz4(data: &[u8]) -> CompressedFileData {
+/// physical blocks (pclusters). Uses single-pass warm hash-chain `Lz4HcState` when `hc` is `Some`
+/// (zero binary search), otherwise `lz4_flex` fast LZ4. Falls back to `PLAIN` for incompressible chunks.
+fn compress_file_vle_lz4(
+    data: &[u8],
+    hc: Option<&mut crate::lz4hc::Lz4HcState>,
+    tmp: &mut [u8],
+) -> CompressedFileData {
     let mut blocks = Vec::new();
     let mut extents = Vec::new();
     let mut pos = 0usize;
     let total = data.len();
-    let mut tmp = vec![0u8; 32 * 1024 + 512];
+
+    if let Some(state) = hc {
+        state.reset();
+        let mut indexed_up_to = 0usize;
+        let pbuf = &mut tmp[..BLOCK_SIZE_USIZE];
+        while pos < total {
+            let blk_offset = blocks.len() as u32;
+            let (is_comp, consumed, clen) = state.compress_pcluster(data, pos, &mut indexed_up_to, pbuf);
+            let mut blk = [0u8; BLOCK_SIZE_USIZE];
+            if is_comp && clen <= BLOCK_SIZE_USIZE {
+                let pad = BLOCK_SIZE_USIZE - clen;
+                blk[pad..].copy_from_slice(&pbuf[..clen]);
+                blocks.push(blk);
+                extents.push(CompressedExtent {
+                    la: pos as u64,
+                    blk_offset,
+                    compressed: true,
+                });
+            } else {
+                blk[..consumed].copy_from_slice(&data[pos..pos + consumed]);
+                blocks.push(blk);
+                extents.push(CompressedExtent {
+                    la: pos as u64,
+                    blk_offset,
+                    compressed: false,
+                });
+            }
+            pos += consumed;
+        }
+        return CompressedFileData { blocks, extents };
+    }
 
     while pos < total {
         let remain = total - pos;
@@ -561,7 +606,7 @@ fn compress_file_vle_lz4(data: &[u8]) -> CompressedFileData {
         let blk_offset = blocks.len() as u32;
 
         // Fast check: if 4 KiB doesn't shrink below 4 KiB, store as PLAIN immediately.
-        let base_ok = lz4_flex::block::compress_into(&data[pos..pos + first_try], &mut tmp)
+        let base_ok = lz4_flex::block::compress_into(&data[pos..pos + first_try], tmp)
             .ok()
             .filter(|&n| n < BLOCK_SIZE_USIZE);
 
@@ -587,10 +632,9 @@ fn compress_file_vle_lz4(data: &[u8]) -> CompressedFileData {
             let max_in = remain.min(24 * 1024);
             let mut lo = BLOCK_SIZE_USIZE + 1;
             let mut hi = max_in;
-            // Quick exponential probe upward first.
             let mut probe = (BLOCK_SIZE_USIZE * 2).min(max_in);
             while probe <= max_in {
-                if let Ok(clen) = lz4_flex::block::compress_into(&data[pos..pos + probe], &mut tmp)
+                if let Ok(clen) = lz4_flex::block::compress_into(&data[pos..pos + probe], tmp)
                     && clen <= BLOCK_SIZE_USIZE
                 {
                     best_in = probe;
@@ -607,10 +651,9 @@ fn compress_file_vle_lz4(data: &[u8]) -> CompressedFileData {
                     break;
                 }
             }
-            // Binary search exact max input length that fits in 4 KiB.
             while lo <= hi {
                 let mid = lo + (hi - lo) / 2;
-                if let Ok(clen) = lz4_flex::block::compress_into(&data[pos..pos + mid], &mut tmp)
+                if let Ok(clen) = lz4_flex::block::compress_into(&data[pos..pos + mid], tmp)
                     && clen <= BLOCK_SIZE_USIZE
                 {
                     best_in = mid;
