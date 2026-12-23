@@ -119,6 +119,7 @@ workspace/x670/
   opreker adb ui [--grep <text>] [--save <path>]
   opreker adb launcher [--reset-state [--no-backup]]
   opreker adb sepolicy [<rule>...] [--file <sepolicy.rule>]
+  opreker adb audit [--markdown] [--save <path>]
   ```
 - **Patch SELinux CIL `mlstrustedobject`** (pure-Rust, idempotent):
   ```bash
@@ -151,4 +152,4 @@ workspace/x670/
 6. **Check `super` size budget before flashing**: pure-Rust `repack` is uncompressed and larger than stock LZ4HC. Use `-z lz4hc,level=9` when flashing into a tight `super` partition (and verify with `dump.erofs` / `fsck.erofs`).
 7. **Dual `build.prop` imports**: when merging `tr_*` partitions into `system_a`, use native `import /tr_<name>/etc/build.prop` lines — never copy prop lines inline.
 8. **Empty/partial regional `super.img`**: Transsion regional super images (e.g. `global/super.img`) mark non-regional partitions as `DONT_CARE` zero holes (`0.00 MiB` allocated, `0x0` magic). `opreker` handles them cleanly by skipping on `unpack` and warning on `debloat`/`prop`/`dump`.
-9. **Always document & archive every completed fix**: write a 5W + 1H debugging note in `debugging/docs/<fix-name>.md`, and if any ROM/config files were modified, run `opreker archive-fix` to save unmodified and patched copies under `debugging/archives/<fix-name>/{stock,edited}/`.
+9. **Always document, archive, and sync every verified fix**: after verifying a fix works live via `adb`, write a 5W + 1H debugging note in `debugging/docs/<fix-name>.md`, apply the corresponding edit into `extracted/<partition>/`, and run `opreker archive-fix` to save unmodified and patched copies under `debugging/archives/<fix-name>/{stock,edited}/`.

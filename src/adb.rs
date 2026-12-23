@@ -550,6 +550,248 @@ pub fn reset_launcher_state(backup: bool) -> Result<()> {
     Ok(())
 }
 
+/// One row in the LineageOS-inspired live hardware/software bring-up audit.
+#[derive(Debug, Clone)]
+pub struct AuditRow {
+    pub category: &'static str,
+    pub status: &'static str,
+    pub detail: String,
+}
+
+/// Run a single-pass live bring-up audit inspired by LineageOS Device Support Requirements.
+pub fn run_device_audit() -> Result<Vec<AuditRow>> {
+    let pb = spinner("running live device bring-up audit");
+    let script = "\
+echo '@@SELINUX@@'; getenforce 2>/dev/null || echo unknown; \
+echo '@@SLOT@@'; getprop ro.boot.slot_suffix; \
+echo '@@ANDROID@@'; getprop ro.build.version.release; \
+echo '@@VERITY@@'; getprop ro.boot.veritymode; \
+echo '@@IDENTITY@@'; echo \"product=$(getprop ro.product.device) vendor=$(getprop ro.product.vendor.device)\"; \
+echo '@@ABI64@@'; getprop ro.product.cpu.abilist64; \
+echo '@@KERNEL@@'; uname -r 2>/dev/null || echo n/a; \
+echo '@@GOV@@'; cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_available_governors 2>/dev/null || echo n/a; \
+echo '@@IOSCHED@@'; cat /sys/block/mmcblk0/queue/scheduler /sys/block/sda/queue/scheduler 2>/dev/null | head -n 1 || echo n/a; \
+echo '@@CRYPTO@@'; echo \"$(getprop ro.crypto.state)/$(getprop ro.crypto.type)\"; \
+echo '@@SIZE@@'; wm size 2>/dev/null | head -n 1; \
+echo '@@DENSITY@@'; wm density 2>/dev/null | head -n 1; \
+echo '@@BLMAX@@'; cat /sys/class/leds/lcd-backlight/max_brightness 2>/dev/null || echo n/a; \
+echo '@@BLPROPS@@'; echo \"opt=$(getprop ro.transsion.backlight.optimization) hal=$(getprop ro.vendor.transsion.backlight_hal.optimization) gamma=$(getprop persist.sys.tran.brightness.gammalinear.convert)\"; \
+echo '@@WIFI@@'; ip -o link show wlan0 2>/dev/null || echo down; \
+echo '@@WIFI_STATE@@'; dumpsys wifi 2>/dev/null | grep -m1 -E 'Wi-Fi is ' || echo unknown; \
+echo '@@BT@@'; dumpsys bluetooth_manager 2>/dev/null | grep -m3 -E '^  (enabled|state|address):' || true; \
+echo '@@RIL@@'; echo \"sim=$(getprop gsm.sim.state) net=$(getprop gsm.network.type) op=$(getprop gsm.operator.alpha)\"; \
+echo '@@AUDIO@@'; ps -ef | grep -E 'android\\.hardware\\.audio' | grep -v grep | wc -l; \
+echo '@@CAMERA@@'; dumpsys media.camera 2>/dev/null | grep -m1 'Number of camera devices:' || echo n/a; \
+echo '@@FP@@'; echo \"fp=$(getprop ro.fingerprint_support) optical=$(getprop ro.optical_fingerprint_support) local_hl=$(getprop ro.local_highlight_support)\"; \
+echo '@@FP_DEATHS@@'; dumpsys fingerprint 2>/dev/null | grep -m1 'HAL deaths' || echo n/a; \
+echo '@@SENSORS@@'; dumpsys sensorservice 2>/dev/null | grep -oE '(accelerometer|gyroscope|proximity|light)' | sort -u | tr '\\n' ' '; echo ''; \
+echo '@@FEATURES@@'; pm list features 2>/dev/null | grep -E 'android\\.hardware\\.(nfc|location\\.gps|telephony|camera\\.front|camera\\.flash)' | sort | tr '\\n' ' '; echo ''; \
+echo '@@USB@@'; getprop sys.usb.config; \
+echo '@@BATTERY@@'; dumpsys battery 2>/dev/null | grep -E 'level:|temperature:' | tr '\\n' ' '; echo ''; \
+echo '@@CODECS@@'; ls /vendor/etc/media_codecs*.xml 2>/dev/null | wc -l; \
+echo '@@TOMBSTONES@@'; ls -1 /data/tombstones/tombstone_* 2>/dev/null | grep -v '\\.pb$' | wc -l; \
+echo '@@AVC_COUNT@@'; dmesg 2>/dev/null | grep 'avc:  denied' | grep -vE 'vendor_memfusion_|vendor_uxcompaction_|usap_pool_primary' | wc -l";
+    let raw = adb_shell(script)?;
+    pb.finish_and_clear();
+
+    Ok(parse_audit_output(&raw))
+}
+
+/// Format audit rows as a Markdown report table suitable for `debugging/docs/audit.md`.
+pub fn format_audit_markdown(rows: &[AuditRow]) -> String {
+    let mut out = String::from(
+        "# Live Device Bring-Up Audit\n\n\
+         | Status | Category | Detail |\n\
+         |---|---|---|\n",
+    );
+    for r in rows {
+        let escaped = r.detail.replace('|', "\\|");
+        out.push_str(&format!("| `{}` | **{}** | {} |\n", r.status, r.category, escaped));
+    }
+    out
+}
+
+/// Parse the section-delimited output of `run_device_audit`.
+pub fn parse_audit_output(raw: &str) -> Vec<AuditRow> {
+    let mut sections: BTreeMap<&str, String> = BTreeMap::new();
+    let mut cur: Option<&str> = None;
+    for line in raw.lines() {
+        if let Some(tag) = line.strip_prefix("@@").and_then(|s| s.strip_suffix("@@")) {
+            cur = Some(tag);
+            sections.entry(tag).or_default();
+        } else if let Some(tag) = cur {
+            let entry = sections.entry(tag).or_default();
+            if !entry.is_empty() {
+                entry.push(' ');
+            }
+            entry.push_str(line.trim());
+        }
+    }
+    let get = |k: &str| sections.get(k).map(String::as_str).unwrap_or("").trim();
+
+    let selinux = get("SELINUX");
+    let selinux_st = if selinux.eq_ignore_ascii_case("Enforcing") {
+        "PASS"
+    } else {
+        "FAIL"
+    };
+
+    let bl_props = get("BLPROPS");
+    let bl_st = if bl_props.contains("=1") {
+        "WARN"
+    } else {
+        "PASS"
+    };
+
+    let wifi_state = get("WIFI_STATE");
+    let wifi_link = get("WIFI");
+    let wifi_st = if wifi_state.contains("enabled") && wifi_link.contains("UP") {
+        "PASS"
+    } else if wifi_state.contains("enabled") {
+        "WARN"
+    } else {
+        "INFO"
+    };
+
+    let bt = get("BT");
+    let bt_st = if bt.contains("00:00:46:00:00:01") {
+        "WARN"
+    } else if bt.contains("ON") || bt.contains("true") {
+        "PASS"
+    } else {
+        "INFO"
+    };
+
+    let ril = get("RIL");
+    let ril_st = if ril.contains("LOADED") || ril.contains("READY") {
+        "PASS"
+    } else if ril.contains("ABSENT") {
+        "INFO"
+    } else {
+        "WARN"
+    };
+
+    let audio_n: usize = get("AUDIO").parse().unwrap_or(0);
+    let audio_st = if audio_n > 0 { "PASS" } else { "FAIL" };
+
+    let cam = get("CAMERA");
+    let cam_st = if cam.contains("Number of camera devices:") && !cam.ends_with(" 0") {
+        "PASS"
+    } else {
+        "WARN"
+    };
+
+    let fp = get("FP");
+    let fp_deaths = get("FP_DEATHS");
+    let fp_st = if fp.contains("fp=1") && fp_deaths.contains(": 0") {
+        "PASS"
+    } else {
+        "WARN"
+    };
+
+    let sensors = get("SENSORS");
+    let sensor_ok = sensors.contains("accelerometer")
+        && sensors.contains("proximity")
+        && sensors.contains("light");
+    let sensors_st = if sensor_ok { "PASS" } else { "WARN" };
+
+    let features = get("FEATURES");
+    let avc_n: usize = get("AVC_COUNT").parse().unwrap_or(0);
+    let avc_st = if avc_n == 0 { "PASS" } else { "WARN" };
+
+    let crypto = get("CRYPTO");
+    let crypto_st = if crypto.starts_with("encrypted/") {
+        "PASS"
+    } else {
+        "WARN"
+    };
+
+    let codecs_n: usize = get("CODECS").parse().unwrap_or(0);
+    let codecs_st = if codecs_n > 0 { "PASS" } else { "WARN" };
+
+    let ts_n: usize = get("TOMBSTONES").parse().unwrap_or(0);
+    let ts_st = if ts_n == 0 { "PASS" } else { "INFO" };
+
+    let allowed_govs = [
+        "conservative", "energy_aware", "energy_step", "interactive", "ondemand",
+        "performance", "powersave", "sched", "sched_pixel", "schedutil", "userspace", "walt",
+    ];
+    let gov_raw = get("GOV");
+    let gov_ok = !gov_raw.is_empty()
+        && gov_raw != "n/a"
+        && gov_raw.split_whitespace().all(|g| allowed_govs.contains(&g));
+    let gov_st = if gov_raw == "n/a" || gov_raw.is_empty() {
+        "INFO"
+    } else if gov_ok {
+        "PASS"
+    } else {
+        "WARN"
+    };
+
+    let abi64 = get("ABI64");
+    let abi_st = if abi64.contains("arm64") { "PASS" } else { "WARN" };
+
+    vec![
+        AuditRow { category: "SELinux", status: selinux_st, detail: selinux.to_string() },
+        AuditRow {
+            category: "Firmware",
+            status: "INFO",
+            detail: format!("Android {} slot={} verity={}", get("ANDROID"), get("SLOT"), get("VERITY")),
+        },
+        AuditRow { category: "Identity", status: "INFO", detail: get("IDENTITY").to_string() },
+        AuditRow { category: "64-bit ABI", status: abi_st, detail: abi64.to_string() },
+        AuditRow {
+            category: "Kernel",
+            status: gov_st,
+            detail: format!("{} | gov=[{}] | io=[{}]", get("KERNEL"), gov_raw, get("IOSCHED")),
+        },
+        AuditRow { category: "Encryption", status: crypto_st, detail: crypto.to_string() },
+        AuditRow {
+            category: "Display",
+            status: "INFO",
+            detail: format!("{} | {} | max_bl={}", get("SIZE"), get("DENSITY"), get("BLMAX")),
+        },
+        AuditRow { category: "Backlight", status: bl_st, detail: bl_props.to_string() },
+        AuditRow {
+            category: "Wi-Fi",
+            status: wifi_st,
+            detail: format!("{wifi_state} ({})", if wifi_link.contains("UP") { "wlan0 UP" } else { "wlan0 down" }),
+        },
+        AuditRow { category: "Bluetooth", status: bt_st, detail: bt.to_string() },
+        AuditRow { category: "RIL", status: ril_st, detail: ril.to_string() },
+        AuditRow {
+            category: "Audio HAL",
+            status: audio_st,
+            detail: format!("{audio_n} process(es)"),
+        },
+        AuditRow { category: "Camera", status: cam_st, detail: cam.to_string() },
+        AuditRow {
+            category: "Fingerprint",
+            status: fp_st,
+            detail: format!("{fp} | {fp_deaths}"),
+        },
+        AuditRow { category: "Sensors", status: sensors_st, detail: sensors.to_string() },
+        AuditRow { category: "Battery", status: "INFO", detail: get("BATTERY").to_string() },
+        AuditRow { category: "Features", status: "INFO", detail: features.to_string() },
+        AuditRow { category: "USB", status: "INFO", detail: get("USB").to_string() },
+        AuditRow {
+            category: "Codecs",
+            status: codecs_st,
+            detail: format!("{codecs_n} vendor media_codecs xml(s)"),
+        },
+        AuditRow {
+            category: "Tombstones",
+            status: ts_st,
+            detail: format!("{ts_n} file(s)"),
+        },
+        AuditRow {
+            category: "dmesg AVCs",
+            status: avc_st,
+            detail: format!("{avc_n} non-noise denial(s)"),
+        },
+    ]
+}
+
 /// Apply one or more SELinux policy statements live via KernelSU `ksud sepolicy patch`.
 pub fn apply_sepolicy(rules: &[String]) -> Result<usize> {
     if rules.is_empty() {

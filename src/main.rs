@@ -7,8 +7,8 @@ use std::time::Instant;
 
 use opreker::adb::{
     apply_sepolicy, bind_mount_file, device_status, dump_ui, fetch_avc_denials, fetch_logcat,
-    inspect_tombstones, launcher_status, reset_launcher_state, reset_props, restart_framework,
-    unmount_file,
+    format_audit_markdown, inspect_tombstones, launcher_status, reset_launcher_state, reset_props,
+    restart_framework, run_device_audit, unmount_file,
 };
 use opreker::debloat::{
     DebloatConfig, apply_surgical_debloat, apply_surgical_restore, scan_app_targets,
@@ -1695,6 +1695,38 @@ fn cmd_adb(args: &[String]) -> Result<()> {
             println!("mmkv.default:\n{}", st.mmkv_listing);
             Ok(())
         }
+        "audit" => {
+            let mut markdown = false;
+            let mut save: Option<PathBuf> = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--markdown" | "--md" => markdown = true,
+                    "--save" | "-o" => {
+                        i += 1;
+                        save = Some(PathBuf::from(
+                            args.get(i)
+                                .ok_or_else(|| Error::InvalidFormat("missing value for --save".into()))?,
+                        ));
+                    }
+                    other => return Err(Error::InvalidFormat(format!("unknown flag '{other}'"))),
+                }
+                i += 1;
+            }
+            let rows = run_device_audit()?;
+            if let Some(dest) = save.as_deref() {
+                let md = format_audit_markdown(&rows);
+                fs::write(dest, md)?;
+                println!("Saved audit report -> {}", dest.display());
+            } else if markdown {
+                print!("{}", format_audit_markdown(&rows));
+            } else {
+                for r in &rows {
+                    println!("  [{:<4}] {:<12} {}", r.status, r.category, r.detail);
+                }
+            }
+            Ok(())
+        }
         "sepolicy" => {
             let mut rules = Vec::new();
             let mut i = 1;
@@ -2117,7 +2149,7 @@ fn print_usage() {
            opreker prop [options] <partition.img>\n\
            opreker merge <target_dir|target.img> <src_dir|src.img> [options]\n\
            opreker --dump <partition.img> <path>... [-o <dir>]\n\
-           opreker adb <status|mount|unmount|restart|resetprop|avc|logcat|tombstone|ui|launcher|sepolicy> [args]\n\
+           opreker adb <status|mount|unmount|restart|resetprop|avc|logcat|tombstone|ui|launcher|sepolicy|audit> [args]\n\
            opreker scan <workspace_dir>\n\
            opreker patch-apk <in.apk> --remove-res <name>... [-o <out.apk>] [--backup-dir <dir>]\n\
            opreker patch-cil <file.cil> --mlstrustedobject <type>... [-o <out.cil>] [--backup-dir <dir>]\n\
