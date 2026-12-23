@@ -6,6 +6,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use opreker::erofs::{is_erofs_image, unpack_erofs};
+use opreker::erofs_writer::repack_erofs_pure;
 use opreker::extract::extract_partitions;
 use opreker::lp::{LpMetadata, LpPartition};
 use opreker::repack::{repack_erofs, RepackOptions};
@@ -264,13 +265,19 @@ fn cmd_repack(cfg: RepackArgs) -> Result<()> {
     let opts = RepackOptions {
         out_path,
         jobs: cfg.jobs.unwrap_or_else(auto_jobs).max(1),
-        compressor: cfg.compressor,
+        compressor: cfg.compressor.clone(),
         auto_selinux: cfg.auto_selinux,
     };
 
-    let report = repack_erofs(&cfg.src_dir, &opts)?;
+    let use_external = matches!(cfg.compressor.as_deref(), Some(c) if c != "none" && c != "pure");
+    let mode_label = if use_external { "mkfs.erofs" } else { "pure-rust" };
+    let report = if use_external {
+        repack_erofs(&cfg.src_dir, &opts)?
+    } else {
+        repack_erofs_pure(&cfg.src_dir, &opts)?
+    };
     println!(
-        "Repacked {} ({:.2} MiB) in {:.3}s  [preserved={}, added={}, removed={}]",
+        "Repacked ({mode_label}) {} ({:.2} MiB) in {:.3}s  [preserved={}, added={}, removed={}]",
         report.out_path.display(),
         mib(report.size_bytes),
         report.elapsed.as_secs_f64(),
@@ -462,8 +469,8 @@ fn print_usage() {
          \n\
          Repack options:\n\
            -o, --out <file.img>     Output EROFS image path\n\
-           -z, --compressor <expr>  Override compressor (default: from meta.json, e.g. lz4hc,level=9)\n\
-           -j, --jobs <n>           Worker threads for mkfs.erofs (default: auto)\n\
+           -z, --compressor <expr>  Default: pure-rust uncompressed; pass e.g. lz4hc,level=9 to use mkfs.erofs\n\
+           -j, --jobs <n>           Worker threads when using mkfs.erofs (default: auto)\n\
                --no-auto-selinux    Skip auto SELinux labeling on newly added files"
     );
 }

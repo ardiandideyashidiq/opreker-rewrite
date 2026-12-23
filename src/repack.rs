@@ -39,15 +39,15 @@ pub struct RepackReport {
     pub elapsed: Duration,
 }
 
-/// Resolved metadata used when streaming an entry into `mkfs.erofs --tar=f`.
+/// Resolved metadata used when writing an entry into an EROFS image.
 #[derive(Debug, Clone)]
-struct ResolvedMeta {
-    uid: u32,
-    gid: u32,
-    mode: u32,
-    mtime: u64,
-    selinux: Option<String>,
-    xattrs: BTreeMap<String, String>,
+pub(crate) struct ResolvedEntry {
+    pub(crate) uid: u32,
+    pub(crate) gid: u32,
+    pub(crate) mode: u32,
+    pub(crate) mtime: u64,
+    pub(crate) selinux: Option<String>,
+    pub(crate) xattrs: BTreeMap<String, String>,
 }
 
 /// Repack an unpacked EROFS directory (`<src_dir>/rootfs` + `<src_dir>/meta.json`)
@@ -125,8 +125,9 @@ pub fn repack_erofs(src_dir: &Path, opts: &RepackOptions) -> Result<RepackReport
 
     // Emit root directory first so mkfs.erofs preserves root uid/gid/mode/selinux.
     seen_paths.insert("/".to_string());
-    let root_meta = resolve_entry_meta(&meta, "/", "dir", &rootfs_dir, opts.auto_selinux);
-    if meta.entries.contains_key("/") {
+    let (root_meta, root_existed) =
+        resolve_entry_meta(&meta, "/", "dir", &rootfs_dir, opts.auto_selinux);
+    if root_existed {
         preserved_entries += 1;
     } else {
         added_entries += 1;
@@ -137,24 +138,16 @@ pub fn repack_erofs(src_dir: &Path, opts: &RepackOptions) -> Result<RepackReport
         let logical_path = format!("/{rel_path}");
         seen_paths.insert(logical_path.clone());
 
-        let resolved = if let Some(existing) = meta.entries.get(&logical_path) {
+        let (resolved, existed) =
+            resolve_entry_meta(&meta, &logical_path, kind, full_path, opts.auto_selinux);
+        if existed {
             preserved_entries += 1;
-            ResolvedMeta {
-                uid: existing.uid,
-                gid: existing.gid,
-                mode: existing.mode,
-                mtime: existing.mtime,
-                selinux: existing.selinux.clone(),
-                xattrs: existing.xattrs.clone(),
-            }
         } else {
             added_entries += 1;
-            let auto = resolve_entry_meta(&meta, &logical_path, kind, full_path, opts.auto_selinux);
-            let ctx = auto.selinux.clone().unwrap_or_default();
-            let perm = format!("{:04o} {}:{}", auto.mode, auto.uid, auto.gid);
+            let ctx = resolved.selinux.clone().unwrap_or_default();
+            let perm = format!("{:04o} {}:{}", resolved.mode, resolved.uid, resolved.gid);
             auto_labeled.push((logical_path.clone(), perm, ctx));
-            auto
-        };
+        }
 
         match kind.as_str() {
             "dir" => {
@@ -234,7 +227,7 @@ pub fn repack_erofs(src_dir: &Path, opts: &RepackOptions) -> Result<RepackReport
     })
 }
 
-fn collect_rootfs_entries(
+pub(crate) fn collect_rootfs_entries(
     base: &Path,
     rel: &Path,
     out: &mut Vec<(String, PathBuf, String)>,
@@ -269,22 +262,26 @@ fn collect_rootfs_entries(
 }
 
 /// Automatic SELinux context, uid/gid, and mode resolver for new/untracked paths.
-fn resolve_entry_meta(
+/// Returns `(resolved_meta, existed_in_meta_json)`.
+pub(crate) fn resolve_entry_meta(
     meta: &ImageMeta,
     logical_path: &str,
     kind: &str,
     host_path: &Path,
     auto_selinux: bool,
-) -> ResolvedMeta {
+) -> (ResolvedEntry, bool) {
     if let Some(existing) = meta.entries.get(logical_path) {
-        return ResolvedMeta {
-            uid: existing.uid,
-            gid: existing.gid,
-            mode: existing.mode,
-            mtime: existing.mtime,
-            selinux: existing.selinux.clone(),
-            xattrs: existing.xattrs.clone(),
-        };
+        return (
+            ResolvedEntry {
+                uid: existing.uid,
+                gid: existing.gid,
+                mode: existing.mode,
+                mtime: existing.mtime,
+                selinux: existing.selinux.clone(),
+                xattrs: existing.xattrs.clone(),
+            },
+            true,
+        );
     }
 
     let is_exec = kind == "file" && is_executable_path_or_elf(logical_path, host_path);
@@ -302,14 +299,17 @@ fn resolve_entry_meta(
         None
     };
 
-    ResolvedMeta {
-        uid,
-        gid,
-        mode,
-        mtime: meta.superblock.build_time,
-        selinux,
-        xattrs: BTreeMap::new(),
-    }
+    (
+        ResolvedEntry {
+            uid,
+            gid,
+            mode,
+            mtime: meta.superblock.build_time,
+            selinux,
+            xattrs: BTreeMap::new(),
+        },
+        false,
+    )
 }
 
 fn infer_uid_gid(meta: &ImageMeta, logical_path: &str, kind: &str, is_exec: bool) -> (u32, u32) {
@@ -414,7 +414,7 @@ fn write_tar_entry(
     kind: &str,
     size: u64,
     link_target: Option<&str>,
-    meta: &ResolvedMeta,
+    meta: &ResolvedEntry,
     data: Option<&mut File>,
     copy_buf: &mut [u8],
 ) -> Result<()> {
