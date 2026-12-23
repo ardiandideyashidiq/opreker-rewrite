@@ -584,7 +584,17 @@ fn compress_file_vle_lz4(
         let pbuf = &mut tmp[..BLOCK_SIZE_USIZE];
         while pos < total {
             let blk_offset = blocks.len() as u32;
-            let (is_comp, consumed, clen) = state.compress_pcluster(data, pos, &mut indexed_up_to, pbuf);
+            let (mut is_comp, mut consumed, clen) =
+                state.compress_pcluster(data, pos, &mut indexed_up_to, pbuf);
+            // Linux 4.19 z_erofs_lz4_decompress checks `ret == outputsize` where `outputsize`
+            // is rounded up to the end of the final 4 KiB cluster on EOF extents (not clamped
+            // to i_size). Never emit a compressed EOF extent whose decompressed length is
+            // shorter than `page_end - pos`: store the tail as PLAIN instead.
+            let page_end = (pos + consumed).div_ceil(BLOCK_SIZE_USIZE) * BLOCK_SIZE_USIZE;
+            if is_comp && pos + consumed == total && (pos + consumed) < page_end {
+                is_comp = false;
+                consumed = (total - pos).min(BLOCK_SIZE_USIZE);
+            }
             let mut blk = [0u8; BLOCK_SIZE_USIZE];
             if is_comp && clen <= BLOCK_SIZE_USIZE {
                 let pad = BLOCK_SIZE_USIZE - clen;
@@ -676,6 +686,22 @@ fn compress_file_vle_lz4(
                     hi = mid - 1;
                 }
             }
+        }
+
+        // Linux 4.19 EOF safety: avoid compressed tail shorter than final 4 KiB cluster.
+        let page_end = (pos + best_in).div_ceil(BLOCK_SIZE_USIZE) * BLOCK_SIZE_USIZE;
+        if pos + best_in == total && (pos + best_in) < page_end {
+            let plain_len = (total - pos).min(BLOCK_SIZE_USIZE);
+            let mut blk = [0u8; BLOCK_SIZE_USIZE];
+            blk[..plain_len].copy_from_slice(&data[pos..pos + plain_len]);
+            blocks.push(blk);
+            extents.push(CompressedExtent {
+                la: pos as u64,
+                blk_offset,
+                compressed: false,
+            });
+            pos += plain_len;
+            continue;
         }
 
         // lz4_0padding: right-align compressed bytes inside the 4 KiB block with leading zeros.
