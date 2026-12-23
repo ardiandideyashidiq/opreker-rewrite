@@ -13,6 +13,7 @@ use opreker::erofs::{dump_erofs_path, is_empty_or_zero_image, is_erofs_image, un
 use opreker::erofs_writer::repack_erofs_pure;
 use opreker::extract::{extract_partitions, is_partition_all_holes};
 use opreker::lp::{LpMetadata, LpPartition};
+use opreker::merge::{MergeOptions, PropStrategy, merge_partitions};
 use opreker::prop::{
     apply_prop_edits, edit_interactive, find_prop_lines, get_prop_value, read_prop_content,
     scan_prop_files, write_prop_surgical,
@@ -53,6 +54,17 @@ struct DumpArgs {
     image_path: PathBuf,
     paths: Vec<String>,
     out_dir: Option<PathBuf>,
+}
+
+struct MergeArgs {
+    target: PathBuf,
+    src: PathBuf,
+    partitions: Vec<String>,
+    dry_run: bool,
+    prop_strategy: PropStrategy,
+    repack: bool,
+    out_img: Option<PathBuf>,
+    compressor: Option<String>,
 }
 
 struct RestoreArgs {
@@ -115,9 +127,10 @@ fn run() -> Result<()> {
         "debloat" => cmd_debloat(parse_debloat_args(&args[1..])?),
         "restore" => cmd_restore(parse_restore_args(&args[1..])?),
         "prop" => cmd_prop(parse_prop_args(&args[1..])?),
+        "merge" => cmd_merge(parse_merge_args(&args[1..])?),
         "dump" | "--dump" => cmd_dump(parse_dump_args(&args[1..])?),
         other => Err(Error::InvalidFormat(format!(
-            "unknown subcommand '{other}' (expected 'unpack', 'repack', 'debloat', 'restore', 'prop', or '--dump')"
+            "unknown subcommand '{other}' (expected 'unpack', 'repack', 'debloat', 'restore', 'prop', 'merge', or '--dump')"
         ))),
     }
 }
@@ -600,7 +613,7 @@ fn cmd_debloat(cfg: DebloatArgs) -> Result<()> {
         }
     };
 
-    if selected_indices.is_empty() {
+    if selected_indices.is_empty() && !cfg.compact {
         println!("Nothing selected — no changes made.");
         return Ok(());
     }
@@ -627,40 +640,45 @@ fn cmd_debloat(cfg: DebloatArgs) -> Result<()> {
         _ => PathBuf::from("debloated").join(img_stem),
     };
 
-    let report = apply_surgical_debloat(
-        &cfg.image_path,
-        &out_path,
-        &config_path,
-        &backup_root,
-        in_place,
-        cfg.punch_holes,
-        &targets,
-        &selected_indices,
-    )?;
+    let target_out = if !selected_indices.is_empty() {
+        let report = apply_surgical_debloat(
+            &cfg.image_path,
+            &out_path,
+            &config_path,
+            &backup_root,
+            in_place,
+            cfg.punch_holes,
+            &targets,
+            &selected_indices,
+        )?;
 
-    println!(
-        "Debloated {} in {:.3}s",
-        report.out_path.display(),
-        report.elapsed.as_secs_f64()
-    );
-    println!(
-        "  Removed {} app(s) ({} inodes) | Saved: {:.2} MiB on-disk ({:.2} MiB logical)",
-        report.removed_apps.len(),
-        report.removed_inodes,
-        mib(report.saved_disk_bytes),
-        mib(report.saved_logical_bytes)
-    );
-    println!("  Backup saved: {}", report.backup_root.display());
-    println!("  Tracker saved: {}", report.config_path.display());
-    for app in &report.removed_apps {
-        println!("  - {app}");
-    }
+        println!(
+            "Debloated {} in {:.3}s",
+            report.out_path.display(),
+            report.elapsed.as_secs_f64()
+        );
+        println!(
+            "  Removed {} app(s) ({} inodes) | Saved: {:.2} MiB on-disk ({:.2} MiB logical)",
+            report.removed_apps.len(),
+            report.removed_inodes,
+            mib(report.saved_disk_bytes),
+            mib(report.saved_logical_bytes)
+        );
+        println!("  Backup saved: {}", report.backup_root.display());
+        println!("  Tracker saved: {}", report.config_path.display());
+        for app in &report.removed_apps {
+            println!("  - {app}");
+        }
+        report.out_path
+    } else {
+        println!("Nothing selected — compacting only.");
+        target_img.to_path_buf()
+    };
 
     if cfg.compact {
-        let before_bytes = fs::metadata(&report.out_path)?.len();
+        let before_bytes = fs::metadata(&cfg.image_path)?.len();
         let compact_start = Instant::now();
-        let parent = report
-            .out_path
+        let parent = target_out
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
@@ -669,8 +687,14 @@ fn cmd_debloat(cfg: DebloatArgs) -> Result<()> {
         let _ = fs::remove_dir_all(&tmp_dir);
         let _ = fs::remove_file(&tmp_img);
 
+        let src_for_compact = if selected_indices.is_empty() {
+            &cfg.image_path
+        } else {
+            &target_out
+        };
+
         let compact_res = (|| -> Result<u64> {
-            unpack_erofs(&report.out_path, &tmp_dir)?;
+            unpack_erofs(src_for_compact, &tmp_dir)?;
             let comp = cfg
                 .compressor
                 .clone()
@@ -686,8 +710,8 @@ fn cmd_debloat(cfg: DebloatArgs) -> Result<()> {
             } else {
                 repack_erofs(&tmp_dir, &opts)?;
             }
-            fs::rename(&tmp_img, &report.out_path)?;
-            Ok(fs::metadata(&report.out_path)?.len())
+            fs::rename(&tmp_img, &target_out)?;
+            Ok(fs::metadata(&target_out)?.len())
         })();
 
         let _ = fs::remove_dir_all(&tmp_dir);
@@ -696,7 +720,7 @@ fn cmd_debloat(cfg: DebloatArgs) -> Result<()> {
         let saved = before_bytes.saturating_sub(after_bytes);
         println!(
             "Compacted {} in {:.3}s: {:.2} MiB -> {:.2} MiB (reclaimed {:.2} MiB)",
-            report.out_path.display(),
+            target_out.display(),
             compact_start.elapsed().as_secs_f64(),
             mib(before_bytes),
             mib(after_bytes),
@@ -1245,6 +1269,201 @@ fn parse_prop_args(args: &[String]) -> Result<PropArgs> {
     })
 }
 
+fn cmd_merge(cfg: MergeArgs) -> Result<()> {
+    let target_is_img = cfg.target.is_file() && is_erofs_image(&cfg.target);
+    let target_dir = if target_is_img {
+        let stem = cfg
+            .target
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("system");
+        let dir = match cfg.target.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.join(stem),
+            _ => PathBuf::from(stem),
+        };
+        if !dir.join("meta.json").is_file() || !dir.join("rootfs").is_dir() {
+            let unpack_report = unpack_erofs(&cfg.target, &dir)?;
+            println!(
+                "Unpacked target {} ({} entries) in {:.3}s -> {}",
+                unpack_report.image_path.display(),
+                unpack_report.entry_count,
+                unpack_report.elapsed.as_secs_f64(),
+                unpack_report.out_dir.display()
+            );
+        }
+        dir
+    } else {
+        cfg.target.clone()
+    };
+
+    let opts = MergeOptions {
+        partitions: cfg.partitions,
+        dry_run: cfg.dry_run,
+        prop_strategy: cfg.prop_strategy,
+    };
+    let report = merge_partitions(&target_dir, &cfg.src, &opts)?;
+
+    let action = if report.dry_run {
+        "Would merge"
+    } else {
+        "Merged"
+    };
+    println!(
+        "{action} {} partition(s) into {} in {:.3}s",
+        report.merged.len(),
+        report.target_dir.display(),
+        report.elapsed.as_secs_f64()
+    );
+    for m in &report.merged {
+        println!(
+            "  {:<18} {:>5} entries  props: +{} imported, {} kept, {} overridden",
+            m.mount_dir,
+            m.entries_merged,
+            m.props_imported,
+            m.props_skipped_conflict,
+            m.props_overridden
+        );
+    }
+    if let Some(bp) = &report.build_prop_path {
+        println!("  build.prop: {}", bp.display());
+    }
+
+    if cfg.repack && !cfg.dry_run {
+        let out_path = cfg.out_img.unwrap_or_else(|| {
+            let name = target_dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("merged");
+            let fname = format!("{name}_merged.img");
+            match target_dir.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p.join(fname),
+                _ => PathBuf::from(fname),
+            }
+        });
+        let use_external =
+            matches!(cfg.compressor.as_deref(), Some(c) if c != "none" && c != "pure");
+        let repack_opts = RepackOptions {
+            out_path,
+            jobs: auto_jobs(),
+            compressor: cfg.compressor,
+            auto_selinux: true,
+        };
+        let repack_report = if use_external {
+            repack_erofs(&target_dir, &repack_opts)?
+        } else {
+            repack_erofs_pure(&target_dir, &repack_opts)?
+        };
+        let mode_label = if use_external {
+            "mkfs.erofs"
+        } else {
+            "pure-rust"
+        };
+        println!(
+            "Repacked ({mode_label}) {} ({:.2} MiB) in {:.3}s  [preserved={}, added={}, removed={}]",
+            repack_report.out_path.display(),
+            mib(repack_report.size_bytes),
+            repack_report.elapsed.as_secs_f64(),
+            repack_report.preserved_entries,
+            repack_report.added_entries,
+            repack_report.removed_entries
+        );
+    }
+
+    Ok(())
+}
+
+fn parse_merge_args(args: &[String]) -> Result<MergeArgs> {
+    let mut target: Option<PathBuf> = None;
+    let mut src: Option<PathBuf> = None;
+    let mut partitions = Vec::new();
+    let mut dry_run = false;
+    let mut prop_strategy = PropStrategy::Keep;
+    let mut repack = false;
+    let mut out_img: Option<PathBuf> = None;
+    let mut compressor: Option<String> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_usage();
+                std::process::exit(0);
+            }
+            "-p" | "--partition" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| Error::InvalidFormat("missing value for --partition".into()))?;
+                partitions.push(val.clone());
+            }
+            "--prop-strategy" => {
+                i += 1;
+                let val = args.get(i).ok_or_else(|| {
+                    Error::InvalidFormat("missing value for --prop-strategy".into())
+                })?;
+                prop_strategy = match val.as_str() {
+                    "keep" => PropStrategy::Keep,
+                    "override" => PropStrategy::Override,
+                    other => {
+                        return Err(Error::InvalidFormat(format!(
+                            "invalid --prop-strategy '{other}' (expected 'keep' or 'override')"
+                        )));
+                    }
+                };
+            }
+            "-o" | "--out" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| Error::InvalidFormat("missing value for --out".into()))?;
+                out_img = Some(PathBuf::from(val));
+            }
+            "-z" | "--compressor" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| Error::InvalidFormat("missing value for --compressor".into()))?;
+                compressor = Some(val.clone());
+            }
+            "--dry-run" => dry_run = true,
+            "--repack" => repack = true,
+            flag if flag.starts_with('-') => {
+                return Err(Error::InvalidFormat(format!("unknown flag: {flag}")));
+            }
+            positional => {
+                if target.is_none() {
+                    target = Some(PathBuf::from(positional));
+                } else if src.is_none() {
+                    src = Some(PathBuf::from(positional));
+                } else {
+                    return Err(Error::InvalidFormat(format!(
+                        "unexpected extra argument: {positional}"
+                    )));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let target = target.ok_or_else(|| {
+        Error::InvalidFormat("missing target system directory or .img path".into())
+    })?;
+    let src = src.ok_or_else(|| {
+        Error::InvalidFormat("missing source directory or .img path to merge".into())
+    })?;
+
+    Ok(MergeArgs {
+        target,
+        src,
+        partitions,
+        dry_run,
+        prop_strategy,
+        repack,
+        out_img,
+        compressor,
+    })
+}
+
 fn auto_jobs() -> usize {
     std::thread::available_parallelism()
         .map(usize::from)
@@ -1273,6 +1492,7 @@ fn print_usage() {
            opreker debloat <partition.img> [options]\n\
            opreker restore <partition.img> [options]\n\
            opreker prop [options] <partition.img>\n\
+           opreker merge <target_dir|target.img> <src_dir|src.img> [options]\n\
            opreker --dump <partition.img> <path>... [-o <dir>]\n\
          \n\
          Unpack options:\n\
@@ -1316,6 +1536,14 @@ fn print_usage() {
            -i, --edit               Open in $VISUAL/$EDITOR/nano/vi (default when no flags)\n\
            -o, --out <file.img>     Output image path (default: <stem>_prop.img)\n\
                --in-place           Surgically write changes in place (instant, < 5 ms)\n\
+         \n\
+         Merge options:\n\
+           -p, --partition <name>       Merge only named partition(s) (repeatable)\n\
+               --prop-strategy <s>      Conflict strategy: keep (default) or override\n\
+               --dry-run                Preview partitions and build.prop changes\n\
+               --repack                 Repack target after merging\n\
+           -o, --out <file.img>         Output image path when using --repack\n\
+           -z, --compressor <expr>      Compressor for --repack (default: pure-rust; e.g. lz4hc,level=9)\n\
          \n\
          Dump options:\n\
            -o, --out <dir>          Output directory (default: <stem>_dump)"

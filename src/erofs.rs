@@ -139,6 +139,16 @@ pub fn infer_mount_point(image_path: &Path) -> String {
     format!("/{stripped}")
 }
 
+/// Scan an EROFS image's metadata tree purely in Rust (no file extraction).
+pub fn scan_erofs_meta(image_path: &Path) -> Result<(ErofsSuperblock, BTreeMap<String, FsEntryMeta>)> {
+    let file = File::open(image_path)?;
+    let sb = read_superblock(&file)?;
+    let mut entries = BTreeMap::new();
+    let mut visited = HashSet::new();
+    walk_dir(&file, &sb, sb.root_nid, "/", &mut visited, &mut entries)?;
+    Ok((sb, entries))
+}
+
 /// Unpack an EROFS image into `<out_dir>/rootfs/` and write `<out_dir>/meta.json`.
 pub fn unpack_erofs(image_path: &Path, out_dir: &Path) -> Result<ErofsUnpackReport> {
     let start = Instant::now();

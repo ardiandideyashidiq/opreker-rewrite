@@ -6,6 +6,7 @@ pub mod erofs_writer;
 pub mod extract;
 pub mod json;
 pub mod lp;
+pub mod merge;
 pub mod progress;
 pub mod prop;
 pub mod repack;
