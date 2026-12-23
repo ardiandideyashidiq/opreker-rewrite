@@ -10,7 +10,7 @@ use opreker::debloat::{
     DebloatConfig, apply_surgical_debloat, apply_surgical_restore, scan_app_targets,
     select_targets_interactive,
 };
-use opreker::diag::run_brightness_test;
+use opreker::diag::{archive_fix, grep_ascii_strings, run_brightness_test, run_fp_test};
 use opreker::erofs::{dump_erofs_path, is_empty_or_zero_image, is_erofs_image, unpack_erofs};
 use opreker::erofs_writer::repack_erofs_pure;
 use opreker::extract::{extract_partitions, is_partition_all_holes};
@@ -135,6 +135,9 @@ fn run() -> Result<()> {
         "scan" => cmd_scan(&args[1..]),
         "patch-apk" => cmd_patch_apk(&args[1..]),
         "test-brightness" => cmd_test_brightness(&args[1..]),
+        "test-fp" => cmd_test_fp(),
+        "archive-fix" => cmd_archive_fix(&args[1..]),
+        "strings" => cmd_strings(&args[1..]),
         other => Err(Error::InvalidFormat(format!(
             "unknown subcommand '{other}' (run --help for usage)"
         ))),
@@ -1666,6 +1669,150 @@ fn cmd_test_brightness(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn cmd_test_fp() -> Result<()> {
+    let s = run_fp_test()?;
+    println!("Live fingerprint / biometric status:");
+    println!(
+        "  ro.fingerprint_support         = {}",
+        s.fp_support_prop
+    );
+    println!(
+        "  ro.optical_fingerprint_support = {}",
+        s.optical_prop
+    );
+    println!(
+        "  ro.local_highlight_support     = {}",
+        s.local_highlight_prop
+    );
+    println!("  scheduler                      = {}", s.scheduler_type);
+    println!("  hal_deaths                     = {}", s.hal_deaths);
+    if !s.biometric_sensors.is_empty() {
+        println!("  biometric sensors:");
+        for line in s.biometric_sensors.lines() {
+            println!("    {}", line.trim());
+        }
+    }
+    if !s.hal_process.is_empty() {
+        println!("  processes:");
+        for line in s.hal_process.lines() {
+            println!("    {line}");
+        }
+    }
+    Ok(())
+}
+
+fn cmd_archive_fix(args: &[String]) -> Result<()> {
+    let mut workspace: Option<PathBuf> = None;
+    let mut name: Option<String> = None;
+    let mut stock = Vec::new();
+    let mut edited = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--stock" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| Error::InvalidFormat("missing value for --stock".into()))?;
+                stock.push(PathBuf::from(v));
+            }
+            "--edited" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| Error::InvalidFormat("missing value for --edited".into()))?;
+                edited.push(PathBuf::from(v));
+            }
+            flag if flag.starts_with('-') => {
+                return Err(Error::InvalidFormat(format!("unknown flag: {flag}")));
+            }
+            positional => {
+                if workspace.is_none() {
+                    workspace = Some(PathBuf::from(positional));
+                } else if name.is_none() {
+                    name = Some(positional.to_string());
+                } else {
+                    return Err(Error::InvalidFormat(format!(
+                        "unexpected extra argument: {positional}"
+                    )));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let workspace = workspace.ok_or_else(|| {
+        Error::InvalidFormat(
+            "usage: opreker archive-fix <workspace> <name> --stock <file>... --edited <file>..."
+                .into(),
+        )
+    })?;
+    let name = name.ok_or_else(|| {
+        Error::InvalidFormat(
+            "usage: opreker archive-fix <workspace> <name> --stock <file>... --edited <file>..."
+                .into(),
+        )
+    })?;
+
+    let report = archive_fix(&workspace, &name, &stock, &edited)?;
+    println!(
+        "Archived fix '{name}' -> {} (stock={}, edited={})",
+        report.archive_dir.display(),
+        report.stock_copied,
+        report.edited_copied
+    );
+    println!("  5W+1H doc: {}", report.doc_path.display());
+    Ok(())
+}
+
+fn cmd_strings(args: &[String]) -> Result<()> {
+    let mut file_path: Option<PathBuf> = None;
+    let mut pattern: Option<String> = None;
+    let mut max_hits = 100usize;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--max" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| Error::InvalidFormat("missing value for --max".into()))?;
+                max_hits = v
+                    .parse::<usize>()
+                    .map_err(|_| Error::InvalidFormat(format!("invalid --max '{v}'")))?;
+            }
+            flag if flag.starts_with('-') => {
+                return Err(Error::InvalidFormat(format!("unknown flag: {flag}")));
+            }
+            positional => {
+                if file_path.is_none() {
+                    file_path = Some(PathBuf::from(positional));
+                } else if pattern.is_none() {
+                    pattern = Some(positional.to_string());
+                } else {
+                    return Err(Error::InvalidFormat(format!(
+                        "unexpected extra argument: {positional}"
+                    )));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let file_path = file_path
+        .ok_or_else(|| Error::InvalidFormat("usage: opreker strings <file> <pattern>".into()))?;
+    let pattern = pattern
+        .ok_or_else(|| Error::InvalidFormat("usage: opreker strings <file> <pattern>".into()))?;
+
+    let hits = grep_ascii_strings(&file_path, &pattern, max_hits)?;
+    for h in &hits {
+        println!("{h}");
+    }
+    Ok(())
+}
+
 fn auto_jobs() -> usize {
     std::thread::available_parallelism()
         .map(usize::from)
@@ -1699,7 +1846,10 @@ fn print_usage() {
            opreker adb <status|mount|unmount|restart|resetprop> [args]\n\
            opreker scan <workspace_dir>\n\
            opreker patch-apk <in.apk> --remove-res <name>... [-o <out.apk>] [--backup-dir <dir>]\n\
-           opreker test-brightness [--steps 5,10,25,...] [--settle-ms 450]\n\\
+           opreker test-brightness [--steps 5,10,25,...] [--settle-ms 450]\n\
+           opreker test-fp\n\
+           opreker archive-fix <workspace> <name> --stock <file>... --edited <file>...\n\
+           opreker strings <file> <pattern> [--max 100]\n\\
          \n\
          Unpack options:\n\
            -o, --out <dir>          Output directory\n\

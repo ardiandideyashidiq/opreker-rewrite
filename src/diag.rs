@@ -1,11 +1,15 @@
-//! Live hardware diagnostic tests executed over `adb`.
+//! Live hardware diagnostic tests, binary string search, and fix archiving.
 
+use std::collections::BTreeSet;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
 use crate::adb::adb_shell;
 use crate::progress::spinner;
-use crate::Result;
+use crate::{Error, Result};
 
 /// One measured point from the live brightness slider curve test.
 #[derive(Debug, Clone)]
@@ -16,6 +20,27 @@ pub struct BrightnessSample {
     pub float_brightness: Option<f64>,
     pub delta_pct: Option<f64>,
     pub ok: bool,
+}
+
+/// Summary of the live fingerprint/biometric stack.
+#[derive(Debug, Clone)]
+pub struct FpStatus {
+    pub hal_process: String,
+    pub optical_prop: String,
+    pub local_highlight_prop: String,
+    pub fp_support_prop: String,
+    pub hal_deaths: String,
+    pub scheduler_type: String,
+    pub biometric_sensors: String,
+}
+
+/// Result returned after archiving a fix under `debugging/archives/<name>/` and scaffolding docs.
+#[derive(Debug, Clone)]
+pub struct ArchiveFixReport {
+    pub archive_dir: PathBuf,
+    pub doc_path: PathBuf,
+    pub stock_copied: usize,
+    pub edited_copied: usize,
 }
 
 /// Sweep `screen_brightness` over `steps`, measure actual kernel backlight vs expected 1:1 scaling,
@@ -78,4 +103,179 @@ pub fn run_brightness_test(steps: &[u32], settle_ms: u64) -> Result<(u32, Vec<Br
 
     pb.finish_and_clear();
     Ok((max_hw, samples))
+}
+
+/// Inspect live fingerprint/biometric services, HAL health, and optical vs side FP props.
+pub fn run_fp_test() -> Result<FpStatus> {
+    let pb = spinner("checking fingerprint and biometric services");
+    let hal_process = adb_shell(
+        "ps -ef | grep -iE 'biometrics\\.fingerprint|fpsensor' | grep -v grep | head -n 3",
+    )
+    .unwrap_or_default();
+    let optical_prop = adb_shell("getprop ro.optical_fingerprint_support")?;
+    let local_highlight_prop = adb_shell("getprop ro.local_highlight_support")?;
+    let fp_support_prop = adb_shell("getprop ro.fingerprint_support")?;
+    let fp_dump = adb_shell("dumpsys fingerprint 2>&1").unwrap_or_default();
+    let hal_deaths = fp_dump
+        .lines()
+        .find(|l| l.contains("HAL deaths"))
+        .map(str::trim)
+        .unwrap_or("n/a")
+        .to_string();
+    let scheduler_type = fp_dump
+        .lines()
+        .find(|l| l.trim_start().starts_with("Type:"))
+        .map(str::trim)
+        .unwrap_or("n/a")
+        .to_string();
+    let biometric_sensors = adb_shell(
+        "dumpsys biometric 2>&1 | grep -E 'ID\\(' | head -n 5",
+    )
+    .unwrap_or_default();
+    pb.finish_and_clear();
+
+    Ok(FpStatus {
+        hal_process,
+        optical_prop,
+        local_highlight_prop,
+        fp_support_prop,
+        hal_deaths,
+        scheduler_type,
+        biometric_sensors,
+    })
+}
+
+/// Copy `stock_files` and `edited_files` into `<workspace>/debugging/archives/<name>/{stock,edited}/`
+/// and scaffold `<workspace>/debugging/docs/<name>.md` if it does not exist yet.
+pub fn archive_fix(
+    workspace: &Path,
+    name: &str,
+    stock_files: &[PathBuf],
+    edited_files: &[PathBuf],
+) -> Result<ArchiveFixReport> {
+    let debugging = workspace.join("debugging");
+    let archive_dir = debugging.join("archives").join(name);
+    let stock_dir = archive_dir.join("stock");
+    let edited_dir = archive_dir.join("edited");
+    let docs_dir = debugging.join("docs");
+    fs::create_dir_all(&stock_dir)?;
+    fs::create_dir_all(&edited_dir)?;
+    fs::create_dir_all(&docs_dir)?;
+
+    let mut stock_copied = 0usize;
+    for src in stock_files {
+        if !src.is_file() {
+            return Err(Error::InvalidFormat(format!(
+                "stock file not found: {}",
+                src.display()
+            )));
+        }
+        let fname = src
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("file")
+            .strip_suffix(".bak")
+            .unwrap_or_else(|| src.file_name().and_then(|s| s.to_str()).unwrap_or("file"));
+        fs::copy(src, stock_dir.join(fname))?;
+        stock_copied += 1;
+    }
+
+    let mut edited_copied = 0usize;
+    for src in edited_files {
+        if !src.is_file() {
+            return Err(Error::InvalidFormat(format!(
+                "edited file not found: {}",
+                src.display()
+            )));
+        }
+        let fname = src.file_name().unwrap_or_default();
+        fs::copy(src, edited_dir.join(fname))?;
+        edited_copied += 1;
+    }
+
+    let doc_path = docs_dir.join(format!("{name}.md"));
+    if !doc_path.exists() {
+        let template = format!(
+            "# {name}\n\n\
+             ## 5W + 1H Summary\n\n\
+             ### What\n\n\
+             ### Who\n\n\
+             ### When\n\n\
+             ### Where\n\
+             - Archive: `{}`\n\n\
+             ### Why\n\n\
+             ### How\n\n\
+             ## Verification\n",
+            archive_dir.display()
+        );
+        fs::write(&doc_path, template)?;
+    }
+
+    Ok(ArchiveFixReport {
+        archive_dir,
+        doc_path,
+        stock_copied,
+        edited_copied,
+    })
+}
+
+/// Pure-Rust ASCII string search inside binaries, APKs, or JARs (case-insensitive, deduplicated).
+pub fn grep_ascii_strings(path: &Path, pattern: &str, max_hits: usize) -> Result<Vec<String>> {
+    let pb = spinner(&format!(
+        "scanning strings in {}",
+        path.file_name().and_then(|s| s.to_str()).unwrap_or("file")
+    ));
+    let mut file = File::open(path)?;
+    let needle = pattern.to_ascii_lowercase();
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut cur = Vec::<u8>::new();
+    let mut hits = BTreeSet::new();
+
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        for &b in &buf[..n] {
+            if (0x20..=0x7E).contains(&b) {
+                cur.push(b);
+            } else {
+                if cur.len() >= 4 {
+                    let s = String::from_utf8_lossy(&cur);
+                    if s.to_ascii_lowercase().contains(&needle) {
+                        hits.insert(s.into_owned());
+                        if hits.len() >= max_hits {
+                            pb.finish_and_clear();
+                            return Ok(hits.into_iter().collect());
+                        }
+                    }
+                }
+                cur.clear();
+            }
+        }
+    }
+
+    if cur.len() >= 4 {
+        let s = String::from_utf8_lossy(&cur);
+        if s.to_ascii_lowercase().contains(&needle) {
+            hits.insert(s.into_owned());
+        }
+    }
+
+    pb.finish_and_clear();
+    Ok(hits.into_iter().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn grep_ascii_strings_finds_matching_tokens() {
+        let tmp = std::env::temp_dir().join(format!("opreker_strings_{}", std::process::id()));
+        fs::write(&tmp, b"\x00\x01ro.optical_fingerprint_support\x00noise\x00abc\x00").unwrap();
+        let hits = grep_ascii_strings(&tmp, "OPTICAL_FINGERPRINT", 50).unwrap();
+        let _ = fs::remove_file(&tmp);
+        assert_eq!(hits, vec!["ro.optical_fingerprint_support"]);
+    }
 }

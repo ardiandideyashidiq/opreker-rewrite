@@ -18,6 +18,11 @@ const SUSPICIOUS_BACKLIGHT_PROPS: &[&str] = &[
     "persist.sys.tran.brightness.gammalinear.convert",
 ];
 
+const SUSPICIOUS_FP_PROPS: &[&str] = &[
+    "ro.optical_fingerprint_support",
+    "ro.local_highlight_support",
+];
+
 const BRIGHTNESS_RES_PREFIXES: &[&str] = &[
     "config_autoBrightnessDisplayValuesNits",
     "config_autoBrightnessLevels",
@@ -94,6 +99,21 @@ pub fn scan_workspace(workspace: &Path) -> Result<ScanReport> {
                 category: "backlight",
                 summary: format!("{key}=1 (not in stock vendor build.prop)"),
                 detail: "Can force 0..4095 backlight scaling on 0..255 panels (full brightness at ~6-20% slider).".into(),
+            });
+        }
+    }
+
+    // 2b. Optical UDFPS fingerprint props present in product but absent in vendor.
+    for &key in SUSPICIOUS_FP_PROPS {
+        if let Some(val) = product_bp.get(key)
+            && val == "1"
+            && !vendor_bp.contains_key(key)
+        {
+            findings.push(ScanFinding {
+                severity: "HIGH",
+                category: "fingerprint",
+                summary: format!("{key}=1 (not in stock vendor build.prop)"),
+                detail: "Forces optical UDFPS mode; disable (=0) on side/capacitive fingerprint devices.".into(),
             });
         }
     }
