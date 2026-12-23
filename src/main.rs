@@ -5,20 +5,24 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
+use opreker::adb::{bind_mount_file, device_status, reset_props, restart_framework, unmount_file};
 use opreker::debloat::{
     DebloatConfig, apply_surgical_debloat, apply_surgical_restore, scan_app_targets,
     select_targets_interactive,
 };
+use opreker::diag::run_brightness_test;
 use opreker::erofs::{dump_erofs_path, is_empty_or_zero_image, is_erofs_image, unpack_erofs};
 use opreker::erofs_writer::repack_erofs_pure;
 use opreker::extract::{extract_partitions, is_partition_all_holes};
 use opreker::lp::{LpMetadata, LpPartition};
 use opreker::merge::{MergeOptions, PropStrategy, merge_partitions};
+use opreker::patch_apk::patch_apk_remove_resources;
 use opreker::prop::{
     apply_prop_edits, edit_interactive, find_prop_lines, get_prop_value, read_prop_content,
     scan_prop_files, write_prop_surgical,
 };
 use opreker::repack::{repack_erofs, RepackOptions};
+use opreker::scan::scan_workspace;
 use opreker::sparse::ImageMap;
 use opreker::{Error, Result};
 
@@ -127,8 +131,12 @@ fn run() -> Result<()> {
         "prop" => cmd_prop(parse_prop_args(&args[1..])?),
         "merge" => cmd_merge(parse_merge_args(&args[1..])?),
         "dump" | "--dump" => cmd_dump(parse_dump_args(&args[1..])?),
+        "adb" => cmd_adb(&args[1..]),
+        "scan" => cmd_scan(&args[1..]),
+        "patch-apk" => cmd_patch_apk(&args[1..]),
+        "test-brightness" => cmd_test_brightness(&args[1..]),
         other => Err(Error::InvalidFormat(format!(
-            "unknown subcommand '{other}' (expected 'unpack', 'repack', 'debloat', 'restore', 'prop', 'merge', or '--dump')"
+            "unknown subcommand '{other}' (run --help for usage)"
         ))),
     }
 }
@@ -1458,6 +1466,206 @@ fn parse_merge_args(args: &[String]) -> Result<MergeArgs> {
     })
 }
 
+fn cmd_adb(args: &[String]) -> Result<()> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        return Err(Error::InvalidFormat(
+            "missing adb subcommand (status|mount|unmount|restart|resetprop)".into(),
+        ));
+    };
+    match sub {
+        "status" => {
+            let s = device_status()?;
+            println!("id:      {}", s.id_line);
+            println!("product: {} ({})", s.product_device, s.product_model);
+            println!("vendor:  {} ({})", s.vendor_device, s.vendor_model);
+            println!("backlight: {}/{}", s.backlight_current, s.backlight_max);
+            Ok(())
+        }
+        "mount" => {
+            let local = args
+                .get(1)
+                .ok_or_else(|| Error::InvalidFormat("usage: opreker adb mount <local> <remote>".into()))?;
+            let remote = args
+                .get(2)
+                .ok_or_else(|| Error::InvalidFormat("usage: opreker adb mount <local> <remote>".into()))?;
+            bind_mount_file(Path::new(local), remote)?;
+            println!("Mounted {local} -> {remote}");
+            Ok(())
+        }
+        "unmount" => {
+            let remote = args
+                .get(1)
+                .ok_or_else(|| Error::InvalidFormat("usage: opreker adb unmount <remote>".into()))?;
+            unmount_file(remote)?;
+            println!("Unmounted {remote}");
+            Ok(())
+        }
+        "restart" => {
+            let restart_lights = args[1..].iter().any(|a| a == "--lights");
+            let elapsed = restart_framework(restart_lights, 60)?;
+            println!("Framework ready in {:.1}s", elapsed.as_secs_f64());
+            Ok(())
+        }
+        "resetprop" => {
+            let pairs = &args[1..];
+            reset_props(pairs)?;
+            println!("Applied {} prop(s) via resetprop", pairs.len());
+            Ok(())
+        }
+        other => Err(Error::InvalidFormat(format!(
+            "unknown adb subcommand '{other}' (expected status|mount|unmount|restart|resetprop)"
+        ))),
+    }
+}
+
+fn cmd_scan(args: &[String]) -> Result<()> {
+    let target = args
+        .first()
+        .ok_or_else(|| Error::InvalidFormat("usage: opreker scan <workspace_dir>".into()))?;
+    let report = scan_workspace(Path::new(target))?;
+    println!("Scanned {}", report.workspace.display());
+    if let (Some(pd), Some(vd)) = (&report.product_device, &report.vendor_device) {
+        println!("  identity: product={pd} | vendor={vd}");
+    }
+    if report.findings.is_empty() {
+        println!("  No port-ROM mismatches detected.");
+        return Ok(());
+    }
+    println!("  Findings ({}):", report.findings.len());
+    for f in &report.findings {
+        println!("    [{}] ({}) {}", f.severity, f.category, f.summary);
+        println!("      {}", f.detail);
+    }
+    Ok(())
+}
+
+fn cmd_patch_apk(args: &[String]) -> Result<()> {
+    let mut in_apk: Option<PathBuf> = None;
+    let mut out_apk: Option<PathBuf> = None;
+    let mut backup_dir: Option<PathBuf> = None;
+    let mut remove_res = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-o" | "--out" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| Error::InvalidFormat("missing value for --out".into()))?;
+                out_apk = Some(PathBuf::from(v));
+            }
+            "--backup-dir" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| Error::InvalidFormat("missing value for --backup-dir".into()))?;
+                backup_dir = Some(PathBuf::from(v));
+            }
+            "--remove-res" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| Error::InvalidFormat("missing value for --remove-res".into()))?;
+                remove_res.push(v.clone());
+            }
+            flag if flag.starts_with('-') => {
+                return Err(Error::InvalidFormat(format!("unknown flag: {flag}")));
+            }
+            positional => {
+                if in_apk.is_some() {
+                    return Err(Error::InvalidFormat(format!(
+                        "unexpected extra argument: {positional}"
+                    )));
+                }
+                in_apk = Some(PathBuf::from(positional));
+            }
+        }
+        i += 1;
+    }
+
+    let in_apk =
+        in_apk.ok_or_else(|| Error::InvalidFormat("missing input APK path".into()))?;
+    let out_apk = out_apk.unwrap_or_else(|| in_apk.clone());
+    let report = patch_apk_remove_resources(&in_apk, &out_apk, &remove_res, backup_dir.as_deref())?;
+    println!(
+        "Patched {} (removed {} XML entries) in {:.3}s",
+        report.out_apk.display(),
+        report.removed_count,
+        report.elapsed.as_secs_f64()
+    );
+    if let Some(bak) = report.backup_path {
+        println!("  Backup: {}", bak.display());
+    }
+    Ok(())
+}
+
+fn cmd_test_brightness(args: &[String]) -> Result<()> {
+    let mut steps = vec![5u32, 10, 25, 51, 77, 102, 128, 192, 255];
+    let mut settle_ms = 450u64;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--steps" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| Error::InvalidFormat("missing value for --steps".into()))?;
+                steps = v
+                    .split(',')
+                    .map(|s| {
+                        s.trim()
+                            .parse::<u32>()
+                            .map_err(|_| Error::InvalidFormat(format!("invalid step '{s}'")))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+            }
+            "--settle-ms" => {
+                i += 1;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| Error::InvalidFormat("missing value for --settle-ms".into()))?;
+                settle_ms = v
+                    .parse::<u64>()
+                    .map_err(|_| Error::InvalidFormat(format!("invalid --settle-ms '{v}'")))?;
+            }
+            flag => return Err(Error::InvalidFormat(format!("unknown flag: {flag}"))),
+        }
+        i += 1;
+    }
+
+    let (max_hw, samples) = run_brightness_test(&steps, settle_ms)?;
+    println!("Live brightness sweep (max_brightness={max_hw}):");
+    let mut failures = 0usize;
+    for s in &samples {
+        let hw = s
+            .hw_brightness
+            .map(|v| format!("{v:>3}/{max_hw}"))
+            .unwrap_or_else(|| "n/a".into());
+        let fl = s
+            .float_brightness
+            .map(|v| format!("{v:.4}"))
+            .unwrap_or_else(|| "n/a".into());
+        let status = if s.ok { "PASS" } else { failures += 1; "FAIL" };
+        let delta = s
+            .delta_pct
+            .map(|d| format!("{d:.1}%"))
+            .unwrap_or_else(|| "n/a".into());
+        println!(
+            "  set={:>3} ({:>3}%)  hw={hw}  float={fl}  delta={delta:<6} [{status}]",
+            s.requested,
+            s.requested * 100 / 255
+        );
+    }
+    if failures > 0 {
+        println!("Result: {failures} step(s) deviated >5% from linear 1:1 scaling.");
+    } else {
+        println!("Result: ALL steps matched linear 1:1 scaling.");
+    }
+    Ok(())
+}
+
 fn auto_jobs() -> usize {
     std::thread::available_parallelism()
         .map(usize::from)
@@ -1482,12 +1690,16 @@ fn print_usage() {
          \n\
          Usage:\n\
            opreker unpack <super.img | partition.img | dir> [options]\n\
-           opreker repack <unpacked_dir> [options]\n\
+           opreker repack <extracted_dir> [options]\n\
            opreker debloat <partition.img> [options]\n\
            opreker restore <partition.img> [options]\n\
            opreker prop [options] <partition.img>\n\
            opreker merge <target_dir|target.img> <src_dir|src.img> [options]\n\
            opreker --dump <partition.img> <path>... [-o <dir>]\n\
+           opreker adb <status|mount|unmount|restart|resetprop> [args]\n\
+           opreker scan <workspace_dir>\n\
+           opreker patch-apk <in.apk> --remove-res <name>... [-o <out.apk>] [--backup-dir <dir>]\n\
+           opreker test-brightness [--steps 5,10,25,...] [--settle-ms 450]\n\\
          \n\
          Unpack options:\n\
            -o, --out <dir>          Output directory\n\
