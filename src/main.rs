@@ -43,6 +43,8 @@ struct DebloatArgs {
     out_path: Option<PathBuf>,
     config_path: Option<PathBuf>,
     punch_holes: bool,
+    compact: bool,
+    compressor: Option<String>,
     list_only: bool,
     remove: Vec<String>,
 }
@@ -653,6 +655,54 @@ fn cmd_debloat(cfg: DebloatArgs) -> Result<()> {
     for app in &report.removed_apps {
         println!("  - {app}");
     }
+
+    if cfg.compact {
+        let before_bytes = fs::metadata(&report.out_path)?.len();
+        let compact_start = Instant::now();
+        let parent = report
+            .out_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let tmp_dir = parent.join(format!(".opreker_compact_{}", std::process::id()));
+        let tmp_img = parent.join(format!(".opreker_compact_{}.img", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let _ = fs::remove_file(&tmp_img);
+
+        let compact_res = (|| -> Result<u64> {
+            unpack_erofs(&report.out_path, &tmp_dir)?;
+            let comp = cfg
+                .compressor
+                .clone()
+                .unwrap_or_else(|| "lz4hc,level=9".into());
+            let opts = RepackOptions {
+                out_path: tmp_img.clone(),
+                jobs: auto_jobs(),
+                compressor: Some(comp.clone()),
+                auto_selinux: true,
+            };
+            if comp == "none" || comp == "pure" {
+                repack_erofs_pure(&tmp_dir, &opts)?;
+            } else {
+                repack_erofs(&tmp_dir, &opts)?;
+            }
+            fs::rename(&tmp_img, &report.out_path)?;
+            Ok(fs::metadata(&report.out_path)?.len())
+        })();
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let _ = fs::remove_file(&tmp_img);
+        let after_bytes = compact_res?;
+        let saved = before_bytes.saturating_sub(after_bytes);
+        println!(
+            "Compacted {} in {:.3}s: {:.2} MiB -> {:.2} MiB (reclaimed {:.2} MiB)",
+            report.out_path.display(),
+            compact_start.elapsed().as_secs_f64(),
+            mib(before_bytes),
+            mib(after_bytes),
+            mib(saved)
+        );
+    }
     Ok(())
 }
 
@@ -808,6 +858,8 @@ fn parse_debloat_args(args: &[String]) -> Result<DebloatArgs> {
     let mut out_path: Option<PathBuf> = None;
     let mut config_path: Option<PathBuf> = None;
     let mut punch_holes = false;
+    let mut compact = false;
+    let mut compressor: Option<String> = None;
     let mut list_only = false;
     let mut remove = Vec::new();
 
@@ -839,8 +891,16 @@ fn parse_debloat_args(args: &[String]) -> Result<DebloatArgs> {
                     .ok_or_else(|| Error::InvalidFormat("missing value for --remove".into()))?;
                 remove.push(val.clone());
             }
+            "-z" | "--compressor" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| Error::InvalidFormat("missing value for --compressor".into()))?;
+                compressor = Some(val.clone());
+            }
             "--in-place" => {} // now the default
             "--punch-holes" => punch_holes = true,
+            "--compact" => compact = true,
             "--list" => list_only = true,
             flag if flag.starts_with('-') => {
                 return Err(Error::InvalidFormat(format!("unknown flag: {flag}")));
@@ -865,6 +925,8 @@ fn parse_debloat_args(args: &[String]) -> Result<DebloatArgs> {
         out_path,
         config_path,
         punch_holes,
+        compact,
+        compressor,
         list_only,
         remove,
     })
@@ -1229,6 +1291,8 @@ fn print_usage() {
          Debloat options:\n\
            -o, --out <file.img>     Write to a different path (default: replace image in place)\n\
            -c, --config <file.json> Tracker JSON path (default: <stem>.debloat.json)\n\
+               --compact            Shrink physical image size after debloat (repacks without removed blocks)\n\
+           -z, --compressor <expr>  Compressor for --compact (default: lz4hc,level=9; or none for pure-rust)\n\
                --punch-holes        Reclaim freed uncompressed blocks via fallocate (disables restore)\n\
            -r, --remove <app|path>  Remove app directory non-interactively (repeatable)\n\
                --list               List APK app directories sorted by size without modifying\n\
