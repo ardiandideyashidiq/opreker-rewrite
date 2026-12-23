@@ -386,10 +386,74 @@ fn cmd_unpack_super(cfg: UnpackArgs) -> Result<()> {
 }
 
 fn cmd_repack(cfg: RepackArgs) -> Result<()> {
-    let (rootfs_dir, meta_path, workspace, name) = resolve_extracted_paths(&cfg.src_dir);
-    let out_path = cfg
-        .out_path
-        .unwrap_or_else(|| workspace.join(format!("{name}.img")));
+    let (_, direct_meta, _, _) = resolve_extracted_paths(&cfg.src_dir);
+    if !direct_meta.is_file() && cfg.src_dir.is_dir() {
+        return cmd_repack_dir(&cfg);
+    }
+    repack_single_dir(&cfg.src_dir, cfg.out_path.clone(), &cfg)
+}
+
+fn cmd_repack_dir(cfg: &RepackArgs) -> Result<()> {
+    let total_start = Instant::now();
+    let base_dir = &cfg.src_dir;
+    let workspace = if base_dir.file_name().and_then(|s| s.to_str()) == Some("extracted") {
+        base_dir
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+    } else {
+        base_dir.as_path()
+    };
+
+    let mut targets: Vec<(String, PathBuf, PathBuf)> = Vec::new();
+    for entry in fs::read_dir(base_dir)? {
+        let path = entry?.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|s| s.to_str()).map(str::to_string) else {
+            continue;
+        };
+        let meta_path = workspace.join("config").join(&name).join("meta.json");
+        if meta_path.is_file() {
+            targets.push((name, path, meta_path));
+        }
+    }
+    targets.sort_by(|a, b| a.0.cmp(&b.0));
+
+    if targets.is_empty() {
+        return Err(Error::InvalidFormat(format!(
+            "no extracted partitions with config/<name>/meta.json found in {}",
+            base_dir.display()
+        )));
+    }
+
+    let out_base = cfg.out_path.as_deref().unwrap_or(workspace);
+    if cfg.out_path.is_some() {
+        fs::create_dir_all(out_base)?;
+    }
+
+    println!(
+        "Repacking {} partition(s) from {} -> {}",
+        targets.len(),
+        base_dir.display(),
+        out_base.display()
+    );
+    for (name, rootfs_dir, _meta_path) in &targets {
+        let out_path = out_base.join(format!("{name}.img"));
+        repack_single_dir(rootfs_dir, Some(out_path), cfg)?;
+    }
+    println!(
+        "Repacked {} partition(s) in {:.3}s",
+        targets.len(),
+        total_start.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
+fn repack_single_dir(src_dir: &Path, out_override: Option<PathBuf>, cfg: &RepackArgs) -> Result<()> {
+    let (rootfs_dir, meta_path, workspace, name) = resolve_extracted_paths(src_dir);
+    let out_path = out_override.unwrap_or_else(|| workspace.join(format!("{name}.img")));
 
     let opts = RepackOptions {
         out_path,
@@ -2143,7 +2207,7 @@ fn print_usage() {
          \n\
          Usage:\n\
            opreker unpack <super.img | partition.img | dir> [options]\n\
-           opreker repack <extracted_dir> [options]\n\
+           opreker repack <extracted_dir | extracted/> [options]\n\
            opreker debloat <partition.img> [options]\n\
            opreker restore <partition.img> [options]\n\
            opreker prop [options] <partition.img>\n\

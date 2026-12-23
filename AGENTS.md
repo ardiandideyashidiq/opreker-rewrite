@@ -66,7 +66,7 @@ workspace/x670/
   ```
 - **Repack** (default: fast pure-Rust uncompressed; use `-z lz4hc,level=9` via `mkfs.erofs` when fitting tight `super` budgets):
   ```bash
-  opreker repack <workspace>/extracted/<partition> [-z lz4hc,level=9] [-o <out.img>]
+  opreker repack <workspace>/extracted/<partition | > [-z lz4hc,level=9] [-o <out.img | out_dir>]
   ```
 - **Extract single file/dir without full unpack**:
   ```bash
