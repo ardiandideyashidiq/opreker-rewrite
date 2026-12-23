@@ -71,7 +71,6 @@ struct RestoreArgs {
     image_path: PathBuf,
     out_path: Option<PathBuf>,
     config_path: Option<PathBuf>,
-    in_place: bool,
     list_only: bool,
     apps: Vec<String>,
 }
@@ -79,7 +78,6 @@ struct RestoreArgs {
 struct PropArgs {
     image_path: PathBuf,
     out_path: Option<PathBuf>,
-    in_place: bool,
     prop_file: Option<String>,
     list_only: bool,
     dump: bool,
@@ -370,7 +368,7 @@ fn cmd_repack(cfg: RepackArgs) -> Result<()> {
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("repacked");
-        let file_name = format!("{name}_repacked.img");
+        let file_name = format!("{name}.img");
         match cfg.src_dir.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => parent.join(file_name),
             _ => PathBuf::from(file_name),
@@ -839,24 +837,14 @@ fn cmd_restore(cfg: RestoreArgs) -> Result<()> {
         return Ok(());
     }
 
-    let out_path = cfg.out_path.unwrap_or_else(|| {
-        let stem = cfg
-            .image_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("image");
-        let fname = format!("{stem}_restored.img");
-        match cfg.image_path.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => parent.join(fname),
-            _ => PathBuf::from(fname),
-        }
-    });
+    let in_place = cfg.out_path.is_none();
+    let out_path = cfg.out_path.unwrap_or_else(|| cfg.image_path.clone());
 
     let report = apply_surgical_restore(
         &cfg.image_path,
         &out_path,
         &config_path,
-        cfg.in_place,
+        in_place,
         &cfg.apps,
     )?;
 
@@ -960,7 +948,6 @@ fn parse_restore_args(args: &[String]) -> Result<RestoreArgs> {
     let mut image_path: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
     let mut config_path: Option<PathBuf> = None;
-    let mut in_place = false;
     let mut list_only = false;
     let mut apps = Vec::new();
 
@@ -992,7 +979,7 @@ fn parse_restore_args(args: &[String]) -> Result<RestoreArgs> {
                     .ok_or_else(|| Error::InvalidFormat("missing value for --app".into()))?;
                 apps.push(val.clone());
             }
-            "--in-place" => in_place = true,
+            "--in-place" => {} // now the default
             "--list" => list_only = true,
             "--all" => apps.clear(),
             flag if flag.starts_with('-') => {
@@ -1017,7 +1004,6 @@ fn parse_restore_args(args: &[String]) -> Result<RestoreArgs> {
         image_path,
         out_path,
         config_path,
-        in_place,
         list_only,
         apps,
     })
@@ -1128,23 +1114,13 @@ fn cmd_prop(cfg: PropArgs) -> Result<()> {
         }
     };
 
-    let out_path = cfg.out_path.unwrap_or_else(|| {
-        let stem = cfg
-            .image_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("image");
-        let fname = format!("{stem}_prop.img");
-        match cfg.image_path.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => parent.join(fname),
-            _ => PathBuf::from(fname),
-        }
-    });
+    let in_place = cfg.out_path.is_none();
+    let out_path = cfg.out_path.unwrap_or_else(|| cfg.image_path.clone());
 
     let report = write_prop_surgical(
         &cfg.image_path,
         &out_path,
-        cfg.in_place,
+        in_place,
         selected,
         &new_content,
     )?;
@@ -1164,7 +1140,6 @@ fn cmd_prop(cfg: PropArgs) -> Result<()> {
 fn parse_prop_args(args: &[String]) -> Result<PropArgs> {
     let mut image_path: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
-    let mut in_place = false;
     let mut prop_file: Option<String> = None;
     let mut list_only = false;
     let mut dump = false;
@@ -1231,7 +1206,7 @@ fn parse_prop_args(args: &[String]) -> Result<PropArgs> {
                     .ok_or_else(|| Error::InvalidFormat("missing value for --remove".into()))?;
                 removes.push(val.clone());
             }
-            "--in-place" => in_place = true,
+            "--in-place" => {} // now the default
             "--list" => list_only = true,
             "--dump" => dump = true,
             "-i" | "--edit" => interactive = true,
@@ -1256,7 +1231,6 @@ fn parse_prop_args(args: &[String]) -> Result<PropArgs> {
     Ok(PropArgs {
         image_path,
         out_path,
-        in_place,
         prop_file,
         list_only,
         dump,
@@ -1334,7 +1308,7 @@ fn cmd_merge(cfg: MergeArgs) -> Result<()> {
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("merged");
-            let fname = format!("{name}_merged.img");
+            let fname = format!("{name}.img");
             match target_dir.parent() {
                 Some(p) if !p.as_os_str().is_empty() => p.join(fname),
                 _ => PathBuf::from(fname),
@@ -1518,9 +1492,8 @@ fn print_usage() {
                --list               List APK app directories sorted by size without modifying\n\
          \n\
          Restore options:\n\
-           -o, --out <file.img>     Output image path (default: <stem>_restored.img)\n\
+           -o, --out <file.img>     Write to a different path (default: replace image in place)\n\
            -c, --config <file.json> Tracker JSON path (default: config/<stem>/debloat.json)\n\
-               --in-place           Restore directly in place (instant, < 5 ms)\n\
            -a, --app <app|path>     Restore only the named app(s) (repeatable; default: all)\n\
                --list               Show removed apps tracked in config without modifying\n\
          \n\
@@ -1534,8 +1507,7 @@ fn print_usage() {
                --append <line>      Append line to end of .prop (repeatable)\n\
                --remove <key|text>  Remove matching line(s) (repeatable)\n\
            -i, --edit               Open in $VISUAL/$EDITOR/nano/vi (default when no flags)\n\
-           -o, --out <file.img>     Output image path (default: <stem>_prop.img)\n\
-               --in-place           Surgically write changes in place (instant, < 5 ms)\n\
+           -o, --out <file.img>     Write to a different path (default: replace image in place)\n\
          \n\
          Merge options:\n\
            -p, --partition <name>       Merge only named partition(s) (repeatable)\n\
