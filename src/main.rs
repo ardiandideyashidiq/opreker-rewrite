@@ -13,6 +13,10 @@ use opreker::erofs::{is_erofs_image, unpack_erofs};
 use opreker::erofs_writer::repack_erofs_pure;
 use opreker::extract::extract_partitions;
 use opreker::lp::{LpMetadata, LpPartition};
+use opreker::prop::{
+    apply_prop_edits, edit_interactive, find_prop_lines, get_prop_value, read_prop_content,
+    scan_prop_files, write_prop_surgical,
+};
 use opreker::repack::{repack_erofs, RepackOptions};
 use opreker::sparse::ImageMap;
 use opreker::{Error, Result};
@@ -53,6 +57,21 @@ struct RestoreArgs {
     apps: Vec<String>,
 }
 
+struct PropArgs {
+    image_path: PathBuf,
+    out_path: Option<PathBuf>,
+    in_place: bool,
+    prop_file: Option<String>,
+    list_only: bool,
+    dump: bool,
+    interactive: bool,
+    find: Vec<String>,
+    get: Vec<String>,
+    sets: Vec<String>,
+    appends: Vec<String>,
+    removes: Vec<String>,
+}
+
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
@@ -75,8 +94,9 @@ fn run() -> Result<()> {
         "repack" => cmd_repack(parse_repack_args(&args[1..])?),
         "debloat" => cmd_debloat(parse_debloat_args(&args[1..])?),
         "restore" => cmd_restore(parse_restore_args(&args[1..])?),
+        "prop" => cmd_prop(parse_prop_args(&args[1..])?),
         other => Err(Error::InvalidFormat(format!(
-            "unknown subcommand '{other}' (expected 'unpack', 'repack', 'debloat', or 'restore')"
+            "unknown subcommand '{other}' (expected 'unpack', 'repack', 'debloat', 'restore', or 'prop')"
         ))),
     }
 }
@@ -767,6 +787,241 @@ fn parse_restore_args(args: &[String]) -> Result<RestoreArgs> {
     })
 }
 
+fn cmd_prop(cfg: PropArgs) -> Result<()> {
+    let scan_start = Instant::now();
+    let (_sb, props) = scan_prop_files(&cfg.image_path)?;
+    let scan_ms = scan_start.elapsed().as_secs_f64() * 1000.0;
+
+    if props.is_empty() {
+        return Err(Error::InvalidFormat(format!(
+            "no .prop files found in {}",
+            cfg.image_path.display()
+        )));
+    }
+
+    if cfg.list_only {
+        println!(
+            "{} ({} .prop file(s) scanned in {:.1} ms)",
+            cfg.image_path.display(),
+            props.len(),
+            scan_ms
+        );
+        for p in &props {
+            println!(
+                "  {:<40} nid={:<10} layout={} size={} bytes",
+                p.path, p.nid, p.layout, p.size
+            );
+        }
+        return Ok(());
+    }
+
+    let selected = if let Some(ref wanted) = cfg.prop_file {
+        props
+            .iter()
+            .find(|p| p.path == *wanted || p.path.ends_with(wanted.as_str()))
+            .ok_or_else(|| Error::PartitionNotFound(wanted.clone()))?
+    } else if props.len() == 1 {
+        &props[0]
+    } else {
+        props
+            .iter()
+            .find(|p| p.path == "/etc/build.prop" || p.path == "/build.prop")
+            .unwrap_or(&props[0])
+    };
+
+    let content = read_prop_content(&cfg.image_path, selected)?;
+
+    let has_query = cfg.dump || !cfg.find.is_empty() || !cfg.get.is_empty();
+    let has_edits = !cfg.sets.is_empty() || !cfg.appends.is_empty() || !cfg.removes.is_empty();
+
+    if cfg.dump {
+        print!("{content}");
+    }
+
+    for key in &cfg.get {
+        if let Some(val) = get_prop_value(&content, key) {
+            println!("{val}");
+        } else {
+            return Err(Error::PartitionNotFound(format!("property key '{key}'")));
+        }
+    }
+
+    for pattern in &cfg.find {
+        let hits = find_prop_lines(&content, pattern);
+        println!(
+            "{} ({} match(es) for '{pattern}' in {})",
+            cfg.image_path.display(),
+            hits.len(),
+            selected.path
+        );
+        for (line_no, line) in hits {
+            println!("  {line_no:>4}: {line}");
+        }
+    }
+
+    if has_query && !has_edits && !cfg.interactive {
+        return Ok(());
+    }
+
+    let new_content = if has_edits {
+        let (updated, changes) =
+            apply_prop_edits(&content, &cfg.sets, &cfg.appends, &cfg.removes);
+        if changes == 0 {
+            println!("No changes made to {}.", selected.path);
+            return Ok(());
+        }
+        updated
+    } else {
+        match edit_interactive(&selected.path, &content)? {
+            Some(updated) => updated,
+            None => {
+                println!("No changes made to {}.", selected.path);
+                return Ok(());
+            }
+        }
+    };
+
+    let out_path = cfg.out_path.unwrap_or_else(|| {
+        let stem = cfg
+            .image_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("image");
+        let fname = format!("{stem}_prop.img");
+        match cfg.image_path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join(fname),
+            _ => PathBuf::from(fname),
+        }
+    });
+
+    let report = write_prop_surgical(
+        &cfg.image_path,
+        &out_path,
+        cfg.in_place,
+        selected,
+        &new_content,
+    )?;
+
+    println!(
+        "Updated {} in {} ({} -> {} bytes, blkaddr={}) in {:.3}s",
+        report.prop_path,
+        report.out_path.display(),
+        report.old_size,
+        report.new_size,
+        report.new_blkaddr,
+        report.elapsed.as_secs_f64()
+    );
+    Ok(())
+}
+
+fn parse_prop_args(args: &[String]) -> Result<PropArgs> {
+    let mut image_path: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut in_place = false;
+    let mut prop_file: Option<String> = None;
+    let mut list_only = false;
+    let mut dump = false;
+    let mut interactive = false;
+    let mut find = Vec::new();
+    let mut get = Vec::new();
+    let mut sets = Vec::new();
+    let mut appends = Vec::new();
+    let mut removes = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_usage();
+                std::process::exit(0);
+            }
+            "-o" | "--out" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| Error::InvalidFormat("missing value for --out".into()))?;
+                out_path = Some(PathBuf::from(val));
+            }
+            "-f" | "--file" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| Error::InvalidFormat("missing value for --file".into()))?;
+                prop_file = Some(val.clone());
+            }
+            "--find" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| Error::InvalidFormat("missing value for --find".into()))?;
+                find.push(val.clone());
+            }
+            "--get" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| Error::InvalidFormat("missing value for --get".into()))?;
+                get.push(val.clone());
+            }
+            "--set" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| Error::InvalidFormat("missing value for --set".into()))?;
+                sets.push(val.clone());
+            }
+            "--append" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| Error::InvalidFormat("missing value for --append".into()))?;
+                appends.push(val.clone());
+            }
+            "--remove" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| Error::InvalidFormat("missing value for --remove".into()))?;
+                removes.push(val.clone());
+            }
+            "--in-place" => in_place = true,
+            "--list" => list_only = true,
+            "--dump" => dump = true,
+            "-i" | "--edit" => interactive = true,
+            flag if flag.starts_with('-') => {
+                return Err(Error::InvalidFormat(format!("unknown flag: {flag}")));
+            }
+            positional => {
+                if image_path.is_some() {
+                    return Err(Error::InvalidFormat(format!(
+                        "unexpected extra argument: {positional}"
+                    )));
+                }
+                image_path = Some(PathBuf::from(positional));
+            }
+        }
+        i += 1;
+    }
+
+    let image_path = image_path
+        .ok_or_else(|| Error::InvalidFormat("missing path to EROFS image".into()))?;
+
+    Ok(PropArgs {
+        image_path,
+        out_path,
+        in_place,
+        prop_file,
+        list_only,
+        dump,
+        interactive,
+        find,
+        get,
+        sets,
+        appends,
+        removes,
+    })
+}
+
 fn auto_jobs() -> usize {
     std::thread::available_parallelism()
         .map(usize::from)
@@ -794,6 +1049,7 @@ fn print_usage() {
            opreker repack <unpacked_dir> [options]\n\
            opreker debloat <partition.img> [options]\n\
            opreker restore <partition.img> [options]\n\
+           opreker prop [options] <partition.img>\n\
          \n\
          Unpack options:\n\
            -o, --out <dir>          Output directory\n\
@@ -821,6 +1077,19 @@ fn print_usage() {
            -c, --config <file.json> Tracker JSON path (default: <stem>.debloat.json)\n\
                --in-place           Restore directly in place (instant, < 5 ms)\n\
            -a, --app <app|path>     Restore only the named app(s) (repeatable; default: all)\n\
-               --list               Show removed apps tracked in config without modifying"
+               --list               Show removed apps tracked in config without modifying\n\
+         \n\
+         Prop options:\n\
+               --list               List all .prop files inside the image\n\
+           -f, --file <path>        Select specific .prop path (default: /etc/build.prop)\n\
+               --dump               Print .prop contents to stdout\n\
+               --find <text>        Search lines (case-insensitive, repeatable)\n\
+               --get <key>          Print value of exact property key (repeatable)\n\
+               --set <key=value>    Update existing key or append if missing (repeatable)\n\
+               --append <line>      Append line to end of .prop (repeatable)\n\
+               --remove <key|text>  Remove matching line(s) (repeatable)\n\
+           -i, --edit               Open in $VISUAL/$EDITOR/nano/vi (default when no flags)\n\
+           -o, --out <file.img>     Output image path (default: <stem>_prop.img)\n\
+               --in-place           Surgically write changes in place (instant, < 5 ms)"
     );
 }

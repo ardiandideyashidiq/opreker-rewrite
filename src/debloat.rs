@@ -1057,7 +1057,7 @@ fn split_parent(path: &str) -> (String, String) {
     }
 }
 
-fn fast_copy_file(src_path: &Path, dst_path: &Path) -> Result<()> {
+pub(crate) fn fast_copy_file(src_path: &Path, dst_path: &Path) -> Result<()> {
     let src = File::open(src_path)?;
     let dst = File::create(dst_path)?;
     let len = src.metadata()?.len();
