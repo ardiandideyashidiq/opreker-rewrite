@@ -140,8 +140,9 @@ impl Lz4HcState {
         let tail_in = max_literals_fitting(avail_out).min(max_tail_in);
         let consumed = (anchor - start_pos) + tail_in;
 
-        // If we couldn't even beat a plain 4 KiB block, fall back to PLAIN.
-        if consumed <= max_out.min(remain) && remain >= max_out {
+        // If we couldn't beat a plain block (including chunk/file tails where `remain < max_out`,
+        // which would otherwise emit two extents inside the same 4 KiB lcluster), fall back to PLAIN.
+        if consumed <= max_out.min(remain) {
             let plain_len = remain.min(max_out);
             return (false, plain_len, plain_len);
         }
@@ -625,5 +626,24 @@ mod tests {
         let clen = state.compress_into(&noise, &mut comp).unwrap();
         let dlen = lz4_flex::block::decompress_into(&comp[..clen], &mut decomp).unwrap();
         assert_eq!(&decomp[..dlen], noise.as_slice());
+    }
+
+    #[test]
+    fn incompressible_tail_under_4096_falls_back_to_plain_single_extent() {
+        let mut data = vec![0u8; 4093];
+        let mut x: u32 = 0x1234_5678;
+        for b in &mut data {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            *b = (x & 0xFF) as u8;
+        }
+        let mut comp = vec![0u8; 4096];
+        let mut state = Lz4HcState::new(16);
+        let mut indexed = 0usize;
+        let (is_comp, consumed, clen) = state.compress_pcluster(&data, 0, &mut indexed, &mut comp);
+        assert!(!is_comp, "expected PLAIN fallback for 4093-byte incompressible tail");
+        assert_eq!(consumed, 4093);
+        assert_eq!(clen, 4093);
     }
 }
