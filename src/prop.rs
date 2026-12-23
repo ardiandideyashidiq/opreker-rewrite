@@ -99,30 +99,7 @@ pub fn read_prop_content(image_path: &Path, prop: &PropFile) -> Result<String> {
             }
             buf
         }
-        _ => {
-            // Try pure-Rust LZ4 decompression first; fall back to dump.erofs for compact/non-LZ4.
-            if let Ok(Some(decompressed)) =
-                crate::erofs::read_compressed_file_lz4(&file, &sb, off, &inode)
-            {
-                decompressed
-            } else {
-                let output = Command::new("dump.erofs")
-                    .arg(format!("--path={}", prop.path))
-                    .arg("--cat")
-                    .arg(image_path)
-                    .output()
-                    .map_err(|err| {
-                        Error::InvalidFormat(format!("failed to run dump.erofs: {err}"))
-                    })?;
-                if !output.status.success() {
-                    return Err(Error::InvalidFormat(format!(
-                        "dump.erofs failed reading {} (status {})",
-                        prop.path, output.status
-                    )));
-                }
-                output.stdout
-            }
-        }
+        _ => crate::erofs_zmap::read_compressed_file(&file, &sb, off, &inode)?,
     };
 
     Ok(String::from_utf8_lossy(&bytes).into_owned())

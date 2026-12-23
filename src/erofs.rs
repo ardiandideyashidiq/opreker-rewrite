@@ -1,19 +1,22 @@
-//! Pure-Rust EROFS metadata scanner and rootless unpacker.
+//! Pure-Rust EROFS metadata scanner and parallel rootless unpacker.
 //!
 //! Reads the EROFS superblock, compact/extended inodes, directory entries,
-//! and inline/shared extended attributes (`security.selinux`, etc.) directly
-//! into a JSON tracker (`meta.json`), while delegating data decompression to
-//! `fsck.erofs --extract` so no root privileges are required.
+//! inline/shared extended attributes (`security.selinux`, etc.), and file data
+//! (`FLAT_PLAIN`, `FLAT_INLINE`, legacy Layout `1`, and compact Layout `3` LZ4)
+//! directly in Rust using `rayon` for parallel extraction.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
-use std::os::unix::fs::FileExt;
+use std::io::{BufWriter, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, Instant};
 
+use rayon::prelude::*;
 use tracing::{debug, info};
 
+use crate::erofs_zmap::{ZScratch, extract_compressed_to_writer, read_compressed_file};
 use crate::json::JsonValue;
 use crate::progress::spinner;
 use crate::{Error, Result};
@@ -145,11 +148,13 @@ pub fn scan_erofs_meta(image_path: &Path) -> Result<(ErofsSuperblock, BTreeMap<S
     let sb = read_superblock(&file)?;
     let mut entries = BTreeMap::new();
     let mut visited = HashSet::new();
-    walk_dir(&file, &sb, sb.root_nid, "/", &mut visited, &mut entries)?;
+    let mut tasks = Vec::new();
+    walk_dir(&file, &sb, sb.root_nid, "/", &mut visited, &mut entries, &mut tasks)?;
     Ok((sb, entries))
 }
 
-/// Unpack an EROFS image directly into `rootfs_dir` and write metadata to `meta_path`.
+/// Unpack an EROFS image directly into `rootfs_dir` and write metadata to `meta_path`
+/// purely in Rust with `rayon` parallel extraction.
 pub fn unpack_erofs(
     image_path: &Path,
     rootfs_dir: &Path,
@@ -165,7 +170,8 @@ pub fn unpack_erofs(
     ));
     let mut entries = BTreeMap::new();
     let mut visited = HashSet::new();
-    walk_dir(&file, &sb, sb.root_nid, "/", &mut visited, &mut entries)?;
+    let mut tasks = Vec::new();
+    walk_dir(&file, &sb, sb.root_nid, "/", &mut visited, &mut entries, &mut tasks)?;
     debug!(entries = entries.len(), "scanned EROFS metadata");
 
     let default_selinux = infer_default_selinux(&entries);
@@ -179,7 +185,7 @@ pub fn unpack_erofs(
             .into(),
         mount_point: mount_point.clone(),
         compressor: "lz4hc,level=9".into(),
-        superblock: sb,
+        superblock: sb.clone(),
         default_selinux,
         entries,
     };
@@ -190,28 +196,51 @@ pub fn unpack_erofs(
     fs::create_dir_all(rootfs_dir)?;
 
     pb.set_message(format!(
-        "extracting {} entries from {}",
+        "extracting {} entries from {} (pure-rust rayon)",
         meta.entries.len(),
         image_path.file_name().and_then(|s| s.to_str()).unwrap_or("image")
     ));
 
-    // Delegate file extraction/decompression to fsck.erofs without root chown/xattr errors.
-    let status = Command::new("fsck.erofs")
-        .arg("--no-preserve-owner")
-        .arg("--overwrite")
-        .arg("-d0")
-        .arg(format!("--extract={}", rootfs_dir.display()))
-        .arg(image_path)
-        .status()
-        .map_err(|err| Error::InvalidFormat(format!("failed to run fsck.erofs: {err}")))?;
-
-    if !status.success() {
-        pb.finish_and_clear();
-        return Err(Error::InvalidFormat(format!(
-            "fsck.erofs failed with status {status} on {}",
-            image_path.display()
-        )));
+    // Phase 1: create directory tree sequentially so parallel file writes never race parent dirs.
+    let mut file_tasks = Vec::new();
+    let mut symlink_tasks = Vec::new();
+    for task in tasks {
+        match task.kind {
+            "dir" => {
+                if task.path != "/" {
+                    fs::create_dir_all(rootfs_dir.join(task.path.trim_start_matches('/')))?;
+                }
+            }
+            "symlink" => symlink_tasks.push(task),
+            _ => file_tasks.push(task),
+        }
     }
+
+    // Phase 2: create symlinks sequentially.
+    for task in symlink_tasks {
+        let dest = rootfs_dir.join(task.path.trim_start_matches('/'));
+        if let Some(parent) = dest.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let target_bytes = read_file_bytes(&file, &sb, task.nid)?;
+        let target_os = std::ffi::OsStr::from_bytes(&target_bytes);
+        let _ = fs::remove_file(&dest);
+        std::os::unix::fs::symlink(target_os, &dest)?;
+    }
+
+    // Phase 3: extract all regular files in parallel via rayon (lock-free pread64 on shared File).
+    let file_ref = &file;
+    let sb_ref = &sb;
+    let root_ref = rootfs_dir;
+    file_tasks.par_iter().try_for_each_init(
+        ZScratch::new,
+        |scratch, task| -> Result<()> {
+            let dest = root_ref.join(task.path.trim_start_matches('/'));
+            extract_regular_file(file_ref, sb_ref, task.nid, &dest, scratch, task.mode)
+        },
+    )?;
 
     if let Some(parent) = meta_path.parent()
         && !parent.as_os_str().is_empty()
@@ -226,7 +255,7 @@ pub fn unpack_erofs(
         entries = meta.entries.len(),
         mount_point = %mount_point,
         elapsed_ms = elapsed.as_millis() as u64,
-        "unpacked EROFS image"
+        "unpacked EROFS image (pure-rust)"
     );
 
     Ok(ErofsUnpackReport {
@@ -239,42 +268,212 @@ pub fn unpack_erofs(
 }
 
 /// Extract a single file or directory `logical_path` from an EROFS image into `out_dir`
-/// without unpacking the whole image.
+/// purely in Rust without unpacking the whole image.
 pub fn dump_erofs_path(image_path: &Path, logical_path: &str, out_dir: &Path) -> Result<PathBuf> {
     let norm = if logical_path.starts_with('/') {
-        logical_path.to_string()
+        logical_path.trim_end_matches('/').to_string()
     } else {
-        format!("/{logical_path}")
+        format!("/{}", logical_path.trim_end_matches('/'))
     };
+    let norm = if norm.is_empty() { "/".to_string() } else { norm };
     let rel = norm.trim_start_matches('/');
     let dest = out_dir.join(rel);
-    if let Some(parent) = dest.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
 
     let pb = spinner(&format!("dumping {norm}"));
-    let status = Command::new("fsck.erofs")
-        .arg("--no-preserve-owner")
-        .arg("--overwrite")
-        .arg("-d0")
-        .arg(format!("--path={norm}"))
-        .arg(format!("--extract={}", dest.display()))
-        .arg(image_path)
-        .status()
-        .map_err(|err| Error::InvalidFormat(format!("failed to run fsck.erofs: {err}")))?;
-    pb.finish_and_clear();
+    let file = File::open(image_path)?;
+    let sb = read_superblock(&file)?;
+    let nid = resolve_path_nid(&file, &sb, &norm)?;
+    let (_, inode) = read_inode(&file, &sb, nid)?;
+    let mut scratch = ZScratch::new();
 
-    if !status.success() {
-        return Err(Error::InvalidFormat(format!(
-            "failed to extract '{norm}' from {} (fsck.erofs status {status})",
-            image_path.display()
-        )));
+    match inode.mode & S_IFMT {
+        S_IFDIR => {
+            fs::create_dir_all(&dest)?;
+            let mut visited = HashSet::new();
+            dump_dir_recursive(&file, &sb, nid, &dest, &mut visited, &mut scratch)?;
+        }
+        S_IFLNK => {
+            if let Some(parent) = dest.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)?;
+            }
+            let target_bytes = read_file_bytes(&file, &sb, nid)?;
+            let target_os = std::ffi::OsStr::from_bytes(&target_bytes);
+            let _ = fs::remove_file(&dest);
+            std::os::unix::fs::symlink(target_os, &dest)?;
+        }
+        _ => {
+            if let Some(parent) = dest.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)?;
+            }
+            extract_regular_file(&file, &sb, nid, &dest, &mut scratch, inode.mode)?;
+        }
     }
-    debug!(path = %norm, dest = %dest.display(), "dumped EROFS path");
-
+    pb.finish_and_clear();
+    debug!(path = %norm, dest = %dest.display(), "dumped EROFS path (pure-rust)");
     Ok(dest)
+}
+
+struct ExtractTask {
+    path: String,
+    nid: u64,
+    kind: &'static str,
+    mode: u32,
+}
+
+fn resolve_path_nid(file: &File, sb: &ErofsSuperblock, logical_path: &str) -> Result<u64> {
+    if logical_path == "/" {
+        return Ok(sb.root_nid);
+    }
+    let mut cur_nid = sb.root_nid;
+    for part in logical_path.trim_start_matches('/').split('/') {
+        if part.is_empty() {
+            continue;
+        }
+        let (inode_off, inode) = read_inode(file, sb, cur_nid)?;
+        let entries = read_dir_entries(file, sb, inode_off, &inode)?;
+        let Some((_, child_nid, _)) = entries.into_iter().find(|(n, _, _)| n == part) else {
+            return Err(Error::PartitionNotFound(format!(
+                "path not found in EROFS image: {logical_path}"
+            )));
+        };
+        cur_nid = child_nid;
+    }
+    Ok(cur_nid)
+}
+
+fn dump_dir_recursive(
+    file: &File,
+    sb: &ErofsSuperblock,
+    nid: u64,
+    dest_dir: &Path,
+    visited: &mut HashSet<u64>,
+    scratch: &mut ZScratch,
+) -> Result<()> {
+    if !visited.insert(nid) {
+        return Ok(());
+    }
+    fs::create_dir_all(dest_dir)?;
+    let (inode_off, inode) = read_inode(file, sb, nid)?;
+    for (name, child_nid, _) in read_dir_entries(file, sb, inode_off, &inode)? {
+        let child_dest = dest_dir.join(&name);
+        let (_, child_inode) = read_inode(file, sb, child_nid)?;
+        match child_inode.mode & S_IFMT {
+            S_IFDIR => {
+                dump_dir_recursive(file, sb, child_nid, &child_dest, visited, scratch)?;
+            }
+            S_IFLNK => {
+                let target_bytes = read_file_bytes(file, sb, child_nid)?;
+                let target_os = std::ffi::OsStr::from_bytes(&target_bytes);
+                let _ = fs::remove_file(&child_dest);
+                std::os::unix::fs::symlink(target_os, &child_dest)?;
+            }
+            _ => {
+                extract_regular_file(file, sb, child_nid, &child_dest, scratch, child_inode.mode)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_file_bytes(file: &File, sb: &ErofsSuperblock, nid: u64) -> Result<Vec<u8>> {
+    let (off, inode) = read_inode(file, sb, nid)?;
+    let blksz = u64::from(sb.block_size);
+    match inode.layout {
+        EROFS_INODE_FLAT_PLAIN => {
+            let mut buf = vec![0u8; inode.size as usize];
+            if inode.size > 0 {
+                file.read_exact_at(&mut buf, u64::from(inode.raw_blkaddr) * blksz)?;
+            }
+            Ok(buf)
+        }
+        EROFS_INODE_FLAT_INLINE => {
+            let mut buf = vec![0u8; inode.size as usize];
+            let tail_len = inode.size % blksz;
+            let full_len = inode.size - tail_len;
+            if full_len > 0 {
+                file.read_exact_at(&mut buf[..full_len as usize], u64::from(inode.raw_blkaddr) * blksz)?;
+            }
+            if tail_len > 0 {
+                let tail_off = off + inode.inode_size + inode.xattr_size;
+                file.read_exact_at(&mut buf[full_len as usize..], tail_off)?;
+            }
+            Ok(buf)
+        }
+        EROFS_INODE_FLAT_COMPRESSION_LEGACY | EROFS_INODE_FLAT_COMPRESSION => {
+            read_compressed_file(file, sb, off, &inode)
+        }
+        other => Err(Error::InvalidFormat(format!(
+            "unsupported EROFS inode layout {other}"
+        ))),
+    }
+}
+
+fn extract_regular_file(
+    file: &File,
+    sb: &ErofsSuperblock,
+    nid: u64,
+    dest: &Path,
+    scratch: &mut ZScratch,
+    mode: u32,
+) -> Result<()> {
+    let (off, inode) = read_inode(file, sb, nid)?;
+    let blksz = u64::from(sb.block_size);
+    let out_file = File::create(dest)?;
+    let mut writer = BufWriter::with_capacity(256 * 1024, out_file);
+
+    match inode.layout {
+        EROFS_INODE_FLAT_PLAIN => {
+            let mut rem = inode.size;
+            let mut src_off = u64::from(inode.raw_blkaddr) * blksz;
+            let mut buf = vec![0u8; rem.min(256 * 1024) as usize];
+            while rem > 0 {
+                let want = rem.min(buf.len() as u64) as usize;
+                file.read_exact_at(&mut buf[..want], src_off)?;
+                writer.write_all(&buf[..want])?;
+                src_off += want as u64;
+                rem -= want as u64;
+            }
+        }
+        EROFS_INODE_FLAT_INLINE => {
+            let tail_len = inode.size % blksz;
+            let full_len = inode.size - tail_len;
+            let mut rem = full_len;
+            let mut src_off = u64::from(inode.raw_blkaddr) * blksz;
+            let mut buf = vec![0u8; inode.size.min(256 * 1024) as usize];
+            while rem > 0 {
+                let want = rem.min(buf.len() as u64) as usize;
+                file.read_exact_at(&mut buf[..want], src_off)?;
+                writer.write_all(&buf[..want])?;
+                src_off += want as u64;
+                rem -= want as u64;
+            }
+            if tail_len > 0 {
+                let tail_off = off + inode.inode_size + inode.xattr_size;
+                let tlen = tail_len as usize;
+                if buf.len() < tlen {
+                    buf.resize(tlen, 0);
+                }
+                file.read_exact_at(&mut buf[..tlen], tail_off)?;
+                writer.write_all(&buf[..tlen])?;
+            }
+        }
+        EROFS_INODE_FLAT_COMPRESSION_LEGACY | EROFS_INODE_FLAT_COMPRESSION => {
+            extract_compressed_to_writer(file, sb, off, &inode, &mut writer, scratch)?;
+        }
+        other => {
+            return Err(Error::InvalidFormat(format!(
+                "unsupported EROFS inode layout {other}"
+            )));
+        }
+    }
+    writer.flush()?;
+    let perm_mode = (mode & 0o777) | 0o600;
+    let _ = fs::set_permissions(dest, fs::Permissions::from_mode(perm_mode));
+    Ok(())
 }
 
 impl ImageMeta {
@@ -488,95 +687,6 @@ pub(crate) struct ParsedInode {
     pub(crate) xattr_size: u64,
 }
 
-/// Decompress a `FLAT_COMPRESSION_LEGACY` (layout `1`) LZ4/LZ4HC EROFS file directly in pure Rust.
-/// Returns `Ok(None)` when the layout is not legacy or uses non-LZ4 compression so callers can
-/// fall back to `dump.erofs` / `fsck.erofs`.
-pub(crate) fn read_compressed_file_lz4(
-    file: &File,
-    sb: &ErofsSuperblock,
-    inode_off: u64,
-    inode: &ParsedInode,
-) -> Result<Option<Vec<u8>>> {
-    const EROFS_INODE_FLAT_COMPRESSION_LEGACY: u16 = 1;
-    const Z_EROFS_LCLUSTER_TYPE_PLAIN: u16 = 0;
-    const Z_EROFS_LCLUSTER_TYPE_HEAD1: u16 = 1;
-    const Z_EROFS_LCLUSTER_TYPE_NONHEAD: u16 = 2;
-
-    if inode.layout != EROFS_INODE_FLAT_COMPRESSION_LEGACY {
-        return Ok(None);
-    }
-    let blksz = u64::from(sb.block_size);
-    let lcluster_size = sb.block_size as usize;
-    let n_lclusters = inode.size.div_ceil(blksz) as usize;
-    if n_lclusters == 0 {
-        return Ok(Some(Vec::new()));
-    }
-
-    // Legacy map header sits immediately after inode + xattrs, 8-byte aligned.
-    let map_off = (inode_off + inode.inode_size + inode.xattr_size + 7) & !7;
-    let mut hdr = [0u8; 8];
-    file.read_exact_at(&mut hdr, map_off)?;
-    let advise = u16::from_le_bytes([hdr[4], hdr[5]]);
-    let algo_type = hdr[6];
-    // Algorithm 0 = LZ4/LZ4HC (head1); skip legacy/unsupported algorithms or big pclusters (>1 block).
-    let algo_head1 = algo_type & 0x0f;
-    let h_clusterbits = (hdr[7] & 0x07) as u32;
-    if algo_head1 != 0 || advise & 0x0001 != 0 || h_clusterbits != 0 {
-        return Ok(None);
-    }
-
-    let mut idxs = vec![0u8; n_lclusters * 8];
-    file.read_exact_at(&mut idxs, map_off + 8)?;
-
-    let mut out = Vec::with_capacity(inode.size as usize);
-    let mut comp_buf = vec![0u8; lcluster_size];
-    let mut decomp_buf = vec![0u8; lcluster_size * 2];
-
-    for i in 0..n_lclusters {
-        let base = i * 8;
-        let di_advise = u16::from_le_bytes([idxs[base], idxs[base + 1]]);
-        let ltype = di_advise & 0x0003;
-        let di_clusterofs = u16::from_le_bytes([idxs[base + 2], idxs[base + 3]]) as usize;
-        let di_blkaddr = u32::from_le_bytes([
-            idxs[base + 4],
-            idxs[base + 5],
-            idxs[base + 6],
-            idxs[base + 7],
-        ]);
-
-        if ltype == Z_EROFS_LCLUSTER_TYPE_PLAIN {
-            file.read_exact_at(&mut comp_buf, u64::from(di_blkaddr) * blksz)?;
-            out.extend_from_slice(&comp_buf);
-        } else if ltype == Z_EROFS_LCLUSTER_TYPE_HEAD1 {
-            file.read_exact_at(&mut comp_buf, u64::from(di_blkaddr) * blksz)?;
-            let src = strip_lz4_leading_zeros(&comp_buf);
-            let Ok(written) = lz4_flex::block::decompress_into(src, &mut decomp_buf) else {
-                return Ok(None);
-            };
-            let take_end = written.min(decomp_buf.len());
-            if di_clusterofs < take_end {
-                out.extend_from_slice(&decomp_buf[di_clusterofs..take_end]);
-            }
-        } else if ltype == Z_EROFS_LCLUSTER_TYPE_NONHEAD {
-            // Covered by the preceding HEAD1 pcluster's decompressed bytes.
-            continue;
-        } else {
-            return Ok(None);
-        }
-    }
-
-    if out.len() < inode.size as usize {
-        return Ok(None);
-    }
-    out.truncate(inode.size as usize);
-    Ok(Some(out))
-}
-
-fn strip_lz4_leading_zeros(block: &[u8]) -> &[u8] {
-    let first_nz = block.iter().position(|&b| b != 0).unwrap_or(block.len());
-    &block[first_nz..]
-}
-
 pub(crate) fn read_inode(file: &File, sb: &ErofsSuperblock, nid: u64) -> Result<(u64, ParsedInode)> {
     let off = u64::from(sb.meta_blkaddr) * u64::from(sb.block_size) + nid * 32;
     let mut buf = [0u8; 64];
@@ -763,9 +873,7 @@ pub(crate) fn read_dir_entries(
             buf
         }
         EROFS_INODE_FLAT_COMPRESSION | EROFS_INODE_FLAT_COMPRESSION_LEGACY => {
-            return Err(Error::InvalidFormat(
-                "compressed EROFS directories are not yet supported by metadata scanner".into(),
-            ));
+            read_compressed_file(file, sb, inode_off, inode)?
         }
         other => {
             return Err(Error::InvalidFormat(format!(
@@ -821,6 +929,7 @@ fn walk_dir(
     path: &str,
     visited: &mut HashSet<u64>,
     out: &mut BTreeMap<String, FsEntryMeta>,
+    tasks: &mut Vec<ExtractTask>,
 ) -> Result<()> {
     let (inode_off, inode) = read_inode(file, sb, nid)?;
     let (selinux, xattrs) = read_xattrs(file, sb, inode_off, &inode)?;
@@ -843,6 +952,12 @@ fn walk_dir(
             xattrs,
         },
     );
+    tasks.push(ExtractTask {
+        path: path.to_string(),
+        nid,
+        kind,
+        mode: inode.mode,
+    });
 
     if kind == "dir" && visited.insert(nid) {
         let children = read_dir_entries(file, sb, inode_off, &inode)?;
@@ -853,7 +968,7 @@ fn walk_dir(
                 format!("{path}/{name}")
             };
             if child_ft == EROFS_FT_DIR {
-                walk_dir(file, sb, child_nid, &child_path, visited, out)?;
+                walk_dir(file, sb, child_nid, &child_path, visited, out, tasks)?;
             } else {
                 let (c_off, c_inode) = read_inode(file, sb, child_nid)?;
                 let (c_selinux, c_xattrs) = read_xattrs(file, sb, c_off, &c_inode)?;
@@ -865,7 +980,7 @@ fn walk_dir(
                 out.insert(
                     child_path.clone(),
                     FsEntryMeta {
-                        path: child_path,
+                        path: child_path.clone(),
                         kind: c_kind.into(),
                         uid: c_inode.uid,
                         gid: c_inode.gid,
@@ -875,6 +990,12 @@ fn walk_dir(
                         xattrs: c_xattrs,
                     },
                 );
+                tasks.push(ExtractTask {
+                    path: child_path,
+                    nid: child_nid,
+                    kind: c_kind,
+                    mode: c_inode.mode,
+                });
             }
         }
     }

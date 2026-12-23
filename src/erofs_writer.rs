@@ -1,11 +1,11 @@
-//! Pure-Rust EROFS image writer (uncompressed, zero external tools).
+//! Pure-Rust EROFS image writer (uncompressed & parallel `rayon` LZ4 `lz4_0padding`).
 //!
 //! Emits a kernel-5.4+ compatible EROFS image with:
-//! - Superblock CRC32C (`sb_csum`) + `mtime` feature flags
+//! - Superblock CRC32C (`sb_csum`) + `mtime` (+ `lz4_0padding` when compressed)
 //! - Compact (32-byte) or extended (64-byte) inodes
 //! - Inline extended attributes (`security.selinux`, etc.)
 //! - Sorted flat-plain directory blocks (`EROFS_INODE_FLAT_PLAIN`)
-//! - Flat-plain regular files and symlinks streamed directly from disk
+//! - Flat-plain or parallel LZ4-compressed regular files (`EROFS_INODE_FLAT_COMPRESSION_LEGACY`)
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
@@ -13,6 +13,7 @@ use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use rayon::prelude::*;
 use tracing::info;
 
 use crate::erofs::{EROFS_SUPER_MAGIC, EROFS_SUPER_OFFSET, ImageMeta};
@@ -28,10 +29,12 @@ const COPY_BUF_SIZE: usize = 256 * 1024;
 
 const EROFS_FEATURE_COMPAT_SB_CHKSUM: u32 = 0x0000_0001;
 const EROFS_FEATURE_COMPAT_MTIME: u32 = 0x0000_0002;
+const EROFS_FEATURE_INCOMPAT_ZERO_PADDING: u32 = 0x0000_0001;
 
 const EROFS_INODE_LAYOUT_COMPACT: u16 = 0;
 const EROFS_INODE_LAYOUT_EXTENDED: u16 = 1;
 const EROFS_INODE_FLAT_PLAIN: u16 = 0;
+const EROFS_INODE_FLAT_COMPRESSION_LEGACY: u16 = 1;
 
 const EROFS_FT_REG_FILE: u8 = 1;
 const EROFS_FT_DIR: u8 = 2;
@@ -57,14 +60,34 @@ struct PlannedEntry {
     ino: u32,
     nlink: u16,
     raw_blkaddr: u32,
+    layout: u16,
+    z_index_bytes: Vec<u8>,
     dir_blocks: Vec<[u8; BLOCK_SIZE_USIZE]>,
 }
 
-/// Write an EROFS image purely in Rust from `rootfs_dir` + `meta_path`.
+/// Write an uncompressed EROFS image purely in Rust from `rootfs_dir` + `meta_path`.
 pub fn repack_erofs_pure(
     rootfs_dir: &Path,
     meta_path: &Path,
     opts: &RepackOptions,
+) -> Result<RepackReport> {
+    repack_erofs_inner(rootfs_dir, meta_path, opts, false)
+}
+
+/// Write an LZ4-compressed (`lz4_0padding`, Layout `1`) EROFS image purely in Rust using `rayon`.
+pub fn repack_erofs_lz4_pure(
+    rootfs_dir: &Path,
+    meta_path: &Path,
+    opts: &RepackOptions,
+) -> Result<RepackReport> {
+    repack_erofs_inner(rootfs_dir, meta_path, opts, true)
+}
+
+fn repack_erofs_inner(
+    rootfs_dir: &Path,
+    meta_path: &Path,
+    opts: &RepackOptions,
+    compress: bool,
 ) -> Result<RepackReport> {
     let start = Instant::now();
     if !meta_path.is_file() {
@@ -125,6 +148,8 @@ pub fn repack_erofs_pure(
         ino: 1,
         nlink: 2,
         raw_blkaddr: 0,
+        layout: EROFS_INODE_FLAT_PLAIN,
+        z_index_bytes: Vec::new(),
         dir_blocks: Vec::new(),
     });
 
@@ -162,6 +187,11 @@ pub fn repack_erofs_pure(
             .push(idx);
 
         let use_ext = needs_extended_inode(file_size, &resolved, meta.superblock.build_time);
+        let layout = if compress && kind == "file" && file_size >= BLOCK_SIZE {
+            EROFS_INODE_FLAT_COMPRESSION_LEGACY
+        } else {
+            EROFS_INODE_FLAT_PLAIN
+        };
         planned.push(PlannedEntry {
             logical_path,
             parent_path,
@@ -178,6 +208,8 @@ pub fn repack_erofs_pure(
             ino: (idx + 1) as u32,
             nlink: 1,
             raw_blkaddr: 0,
+            layout,
+            z_index_bytes: Vec::new(),
             dir_blocks: Vec::new(),
         });
     }
@@ -207,13 +239,23 @@ pub fn repack_erofs_pure(
     }
 
     // Pass 1: assign sequential NIDs inside metadata zone starting at block 1.
+    // For compressed Layout 1 files, reserve the exact 8-byte-aligned VLE index size upfront.
     let mut meta_cursor = 0u64;
     for entry in &mut planned {
         debug_assert!(meta_cursor.is_multiple_of(32));
         entry.nid = meta_cursor / 32;
         let isz = if entry.use_extended_inode { 64 } else { 32 };
         entry.inode_size = isz;
-        let total_inode_bytes = align_up(isz + entry.xattr_ibody.len() as u64, 32);
+        let base_len = isz + entry.xattr_ibody.len() as u64;
+        let extra = if entry.layout == EROFS_INODE_FLAT_COMPRESSION_LEGACY {
+            let aligned = align_up(base_len, 8) - base_len;
+            let n_lclusters = entry.file_size.div_ceil(BLOCK_SIZE);
+            // Linux Z_EROFS_FULL_INDEX_ALIGN: 8B align pad + 8B z_erofs_map_header + n * 8B VLE index.
+            aligned + 16 + n_lclusters * 8
+        } else {
+            0
+        };
+        let total_inode_bytes = align_up(base_len + extra, 32);
         meta_cursor = meta_cursor
             .checked_add(total_inode_bytes)
             .ok_or_else(|| Error::InvalidFormat("metadata size overflow".into()))?;
@@ -265,59 +307,12 @@ pub fn repack_erofs_pure(
         }
     }
 
-    // Pass 3: assign contiguous data block addresses for all non-empty entries.
-    let mut cur_block = data_start_block;
-    for entry in &mut planned {
-        let blks = if entry.kind == "dir" {
-            entry.dir_blocks.len() as u64
-        } else {
-            entry.file_size.div_ceil(BLOCK_SIZE)
-        };
-        if blks > 0 {
-            entry.raw_blkaddr = u32::try_from(cur_block)
-                .map_err(|_| Error::InvalidFormat("EROFS image exceeds 16 TiB block limit".into()))?;
-            cur_block = cur_block
-                .checked_add(blks)
-                .ok_or_else(|| Error::InvalidFormat("block count overflow".into()))?;
-        }
-    }
-    let total_blocks = u32::try_from(cur_block)
-        .map_err(|_| Error::InvalidFormat("EROFS total block count exceeds u32".into()))?;
-
-    // Write image: block 0 (superblock), metadata blocks, then data blocks.
+    // Pass 3: write data zone (seek past reserved block 0 + metadata zone), streaming
+    // compressed files in parallel batches via rayon, then write superblock + metadata at offset 0.
     let out_file = File::create(&opts.out_path)?;
     let mut writer = BufWriter::with_capacity(COPY_BUF_SIZE, out_file);
+    writer.seek(SeekFrom::Start(data_start_block * BLOCK_SIZE))?;
 
-    let root_nid = u16::try_from(planned[0].nid)
-        .map_err(|_| Error::InvalidFormat("root NID exceeds u16".into()))?;
-    let sb_block = build_superblock_block(
-        root_nid,
-        planned.len() as u64,
-        meta.superblock.build_time,
-        total_blocks,
-        &meta.superblock.uuid,
-        &meta.superblock.volume_name,
-    )?;
-    writer.write_all(&sb_block)?;
-
-    // Write metadata zone.
-    let mut written_meta = 0u64;
-    for entry in &planned {
-        let encoded = encode_inode(entry, meta.superblock.build_time);
-        writer.write_all(&encoded)?;
-        written_meta += encoded.len() as u64;
-        let pad = align_up(written_meta, 32) - written_meta;
-        if pad > 0 {
-            writer.write_all(&vec![0u8; pad as usize])?;
-            written_meta += pad;
-        }
-    }
-    let meta_pad = (meta_blocks * BLOCK_SIZE) - written_meta;
-    if meta_pad > 0 {
-        writer.write_all(&vec![0u8; meta_pad as usize])?;
-    }
-
-    // Write data zone with live byte progress bar.
     let total_file_bytes: u64 = planned
         .iter()
         .filter(|e| e.kind == "file")
@@ -331,26 +326,113 @@ pub fn repack_erofs_pure(
         .unwrap_or("repack");
     let pb = byte_bar(total_file_bytes, label);
 
+    let mut cur_block = data_start_block;
     let mut copy_buf = vec![0u8; COPY_BUF_SIZE];
     let zero_block = [0u8; BLOCK_SIZE_USIZE];
-    for entry in &planned {
+    let pool = if compress {
+        Some(
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(opts.jobs.max(1))
+                .build()
+                .map_err(|err| Error::InvalidFormat(format!("failed to build rayon pool: {err}")))?,
+        )
+    } else {
+        None
+    };
+
+    // Pre-compress all Layout 1 files in parallel batches via rayon (bounded RAM, all cores busy).
+    let comp_indices: Vec<usize> = planned
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| (e.layout == EROFS_INODE_FLAT_COMPRESSION_LEGACY).then_some(i))
+        .collect();
+    let mut comp_results: HashMap<usize, CompressedFileData> = HashMap::new();
+    if let Some(pool_ref) = pool.as_ref() {
+        let mut batch = Vec::new();
+        let mut batch_bytes = 0u64;
+        const BATCH_LIMIT: u64 = 128 * 1024 * 1024;
+        for idx in comp_indices {
+            batch_bytes += planned[idx].file_size;
+            batch.push((idx, planned[idx].full_path.clone()));
+            if batch_bytes >= BATCH_LIMIT {
+                let done: Result<Vec<(usize, CompressedFileData)>> = pool_ref.install(|| {
+                    batch
+                        .par_iter()
+                        .map(|(i, p)| {
+                            let bytes = fs::read(p)?;
+                            Ok((*i, compress_file_vle_lz4(&bytes)))
+                        })
+                        .collect()
+                });
+                for (i, d) in done? {
+                    comp_results.insert(i, d);
+                }
+                batch.clear();
+                batch_bytes = 0;
+            }
+        }
+        if !batch.is_empty() {
+            let done: Result<Vec<(usize, CompressedFileData)>> = pool_ref.install(|| {
+                batch
+                    .par_iter()
+                    .map(|(i, p)| {
+                        let bytes = fs::read(p)?;
+                        Ok((*i, compress_file_vle_lz4(&bytes)))
+                    })
+                    .collect()
+            });
+            for (i, d) in done? {
+                comp_results.insert(i, d);
+            }
+        }
+    }
+
+    for (entry_idx, entry) in planned.iter_mut().enumerate() {
         match entry.kind.as_str() {
             "dir" => {
-                for blk in &entry.dir_blocks {
-                    writer.write_all(blk)?;
+                if !entry.dir_blocks.is_empty() {
+                    entry.raw_blkaddr = u32::try_from(cur_block).map_err(|_| {
+                        Error::InvalidFormat("EROFS image exceeds 16 TiB block limit".into())
+                    })?;
+                    for blk in &entry.dir_blocks {
+                        writer.write_all(blk)?;
+                    }
+                    cur_block += entry.dir_blocks.len() as u64;
                 }
             }
             "symlink" => {
                 if !entry.symlink_target.is_empty() {
+                    entry.raw_blkaddr = u32::try_from(cur_block).map_err(|_| {
+                        Error::InvalidFormat("EROFS image exceeds 16 TiB block limit".into())
+                    })?;
                     writer.write_all(&entry.symlink_target)?;
                     let rem = entry.symlink_target.len() % BLOCK_SIZE_USIZE;
                     if rem != 0 {
                         writer.write_all(&zero_block[..BLOCK_SIZE_USIZE - rem])?;
                     }
+                    cur_block += entry.symlink_target.len().div_ceil(BLOCK_SIZE_USIZE) as u64;
                 }
+            }
+            _ if entry.layout == EROFS_INODE_FLAT_COMPRESSION_LEGACY => {
+                let cdata = comp_results.remove(&entry_idx).unwrap();
+                let base_blkaddr = u32::try_from(cur_block).map_err(|_| {
+                    Error::InvalidFormat("EROFS image exceeds 16 TiB block limit".into())
+                })?;
+                let z_idx = build_legacy_z_index(entry.file_size, &cdata.extents, base_blkaddr);
+                for blk in &cdata.blocks {
+                    writer.write_all(blk)?;
+                }
+                let pclusters = cdata.blocks.len() as u32;
+                cur_block += u64::from(pclusters);
+                entry.raw_blkaddr = pclusters; // compressed_blocks
+                entry.z_index_bytes = z_idx;
+                pb.inc(entry.file_size);
             }
             _ => {
                 if entry.file_size > 0 {
+                    entry.raw_blkaddr = u32::try_from(cur_block).map_err(|_| {
+                        Error::InvalidFormat("EROFS image exceeds 16 TiB block limit".into())
+                    })?;
                     let mut f = File::open(&entry.full_path)?;
                     let mut remaining = entry.file_size;
                     while remaining > 0 {
@@ -372,17 +454,58 @@ pub fn repack_erofs_pure(
                     if rem != 0 {
                         writer.write_all(&zero_block[..BLOCK_SIZE_USIZE - rem])?;
                     }
+                    cur_block += entry.file_size.div_ceil(BLOCK_SIZE);
                 }
             }
         }
     }
 
+    let total_blocks = u32::try_from(cur_block)
+        .map_err(|_| Error::InvalidFormat("EROFS total block count exceeds u32".into()))?;
     writer.flush()?;
-    pb.finish_and_clear();
     let mut inner = writer
         .into_inner()
         .map_err(|err| Error::Io(err.into_error()))?;
     let final_size = inner.seek(SeekFrom::End(0))?;
+
+    // Seek back and write block 0 (superblock) + metadata zone.
+    inner.seek(SeekFrom::Start(0))?;
+    let mut head_writer = BufWriter::with_capacity(COPY_BUF_SIZE, inner);
+    let root_nid = u16::try_from(planned[0].nid)
+        .map_err(|_| Error::InvalidFormat("root NID exceeds u16".into()))?;
+    let feat_incompat = if compress {
+        EROFS_FEATURE_INCOMPAT_ZERO_PADDING
+    } else {
+        0
+    };
+    let sb_block = build_superblock_block(
+        root_nid,
+        planned.len() as u64,
+        meta.superblock.build_time,
+        total_blocks,
+        &meta.superblock.uuid,
+        &meta.superblock.volume_name,
+        feat_incompat,
+    )?;
+    head_writer.write_all(&sb_block)?;
+
+    let mut written_meta = 0u64;
+    for entry in &planned {
+        let encoded = encode_inode(entry, meta.superblock.build_time);
+        head_writer.write_all(&encoded)?;
+        written_meta += encoded.len() as u64;
+        let pad = align_up(written_meta, 32) - written_meta;
+        if pad > 0 {
+            head_writer.write_all(&vec![0u8; pad as usize])?;
+            written_meta += pad;
+        }
+    }
+    let meta_pad = (meta_blocks * BLOCK_SIZE) - written_meta;
+    if meta_pad > 0 {
+        head_writer.write_all(&vec![0u8; meta_pad as usize])?;
+    }
+    head_writer.flush()?;
+    pb.finish_and_clear();
 
     let removed_entries = meta
         .entries
@@ -412,6 +535,163 @@ pub fn repack_erofs_pure(
     })
 }
 
+struct CompressedExtent {
+    la: u64,
+    blk_offset: u32,
+    compressed: bool,
+}
+
+struct CompressedFileData {
+    blocks: Vec<[u8; BLOCK_SIZE_USIZE]>,
+    extents: Vec<CompressedExtent>,
+}
+
+/// Compress a file into variable-length input extents packed into fixed 4 KiB LZ4 `lz4_0padding`
+/// physical blocks (pclusters). Falls back to `PLAIN` for incompressible 4 KiB chunks.
+fn compress_file_vle_lz4(data: &[u8]) -> CompressedFileData {
+    let mut blocks = Vec::new();
+    let mut extents = Vec::new();
+    let mut pos = 0usize;
+    let total = data.len();
+    let mut tmp = vec![0u8; 32 * 1024 + 512];
+
+    while pos < total {
+        let remain = total - pos;
+        let first_try = remain.min(BLOCK_SIZE_USIZE);
+        let blk_offset = blocks.len() as u32;
+
+        // Fast check: if 4 KiB doesn't shrink below 4 KiB, store as PLAIN immediately.
+        let base_ok = lz4_flex::block::compress_into(&data[pos..pos + first_try], &mut tmp)
+            .ok()
+            .filter(|&n| n < BLOCK_SIZE_USIZE);
+
+        let Some(base_clen) = base_ok else {
+            let mut blk = [0u8; BLOCK_SIZE_USIZE];
+            blk[..first_try].copy_from_slice(&data[pos..pos + first_try]);
+            blocks.push(blk);
+            extents.push(CompressedExtent {
+                la: pos as u64,
+                blk_offset,
+                compressed: false,
+            });
+            pos += first_try;
+            continue;
+        };
+
+        // Grow input window greedily as long as compressed output fits inside one 4 KiB pcluster.
+        let mut best_in = first_try;
+        let mut best_clen = base_clen;
+        let mut best_bytes = tmp[..base_clen].to_vec();
+
+        if remain > BLOCK_SIZE_USIZE {
+            let max_in = remain.min(24 * 1024);
+            let mut lo = BLOCK_SIZE_USIZE + 1;
+            let mut hi = max_in;
+            // Quick exponential probe upward first.
+            let mut probe = (BLOCK_SIZE_USIZE * 2).min(max_in);
+            while probe <= max_in {
+                if let Ok(clen) = lz4_flex::block::compress_into(&data[pos..pos + probe], &mut tmp)
+                    && clen <= BLOCK_SIZE_USIZE
+                {
+                    best_in = probe;
+                    best_clen = clen;
+                    best_bytes.clear();
+                    best_bytes.extend_from_slice(&tmp[..clen]);
+                    lo = probe + 1;
+                    if probe == max_in {
+                        break;
+                    }
+                    probe = (probe * 2).min(max_in);
+                } else {
+                    hi = probe - 1;
+                    break;
+                }
+            }
+            // Binary search exact max input length that fits in 4 KiB.
+            while lo <= hi {
+                let mid = lo + (hi - lo) / 2;
+                if let Ok(clen) = lz4_flex::block::compress_into(&data[pos..pos + mid], &mut tmp)
+                    && clen <= BLOCK_SIZE_USIZE
+                {
+                    best_in = mid;
+                    best_clen = clen;
+                    best_bytes.clear();
+                    best_bytes.extend_from_slice(&tmp[..clen]);
+                    lo = mid + 1;
+                } else if mid == 0 {
+                    break;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+        }
+
+        // lz4_0padding: right-align compressed bytes inside the 4 KiB block with leading zeros.
+        let mut blk = [0u8; BLOCK_SIZE_USIZE];
+        let pad = BLOCK_SIZE_USIZE - best_clen;
+        blk[pad..].copy_from_slice(&best_bytes[..best_clen]);
+        blocks.push(blk);
+        extents.push(CompressedExtent {
+            la: pos as u64,
+            blk_offset,
+            compressed: true,
+        });
+        pos += best_in;
+    }
+
+    CompressedFileData { blocks, extents }
+}
+
+/// Build the 16-byte legacy prefix (8B align/pad + 8B `z_erofs_map_header`) + `n_lclusters * 8` VLE index.
+fn build_legacy_z_index(file_size: u64, extents: &[CompressedExtent], base_blkaddr: u32) -> Vec<u8> {
+    let n_lclusters = file_size.div_ceil(BLOCK_SIZE) as usize;
+    let mut out = Vec::with_capacity(16 + n_lclusters * 8);
+    // Per mkfs.erofs Layout 1 (FLAT_COMPRESSION_LEGACY): 8B pad + 8B z_erofs_map_header before lcn 0.
+    out.extend_from_slice(&[0u8; 16]);
+
+    let mut ext_idx = 0usize;
+    for lcn in 0..n_lclusters {
+        let lcn_start = (lcn as u64) * BLOCK_SIZE;
+        let lcn_end = lcn_start + BLOCK_SIZE;
+
+        // Advance to the first extent that starts inside [lcn_start, lcn_end).
+        while ext_idx < extents.len() && extents[ext_idx].la < lcn_start {
+            ext_idx += 1;
+        }
+        if ext_idx < extents.len() && extents[ext_idx].la < lcn_end {
+            let ext = &extents[ext_idx];
+            let advise: u16 = if ext.compressed { 1 } else { 0 }; // HEAD1=1, PLAIN=0
+            let clusterofs = (ext.la - lcn_start) as u16;
+            let blkaddr = base_blkaddr + ext.blk_offset;
+            out.extend_from_slice(&advise.to_le_bytes());
+            out.extend_from_slice(&clusterofs.to_le_bytes());
+            out.extend_from_slice(&blkaddr.to_le_bytes());
+            ext_idx += 1;
+        } else {
+            // NONHEAD: per Linux struct z_erofs_lcluster_index, delta[0] lives in di_u (bytes 4..6)
+            // and delta[1] in bytes 6..8; di_clusterofs (bytes 2..4) is 0.
+            let prev_head_lcn = if ext_idx > 0 {
+                (extents[ext_idx - 1].la / BLOCK_SIZE) as usize
+            } else {
+                0
+            };
+            let next_head_lcn = if ext_idx < extents.len() {
+                (extents[ext_idx].la / BLOCK_SIZE) as usize
+            } else {
+                n_lclusters
+            };
+            let delta0 = (lcn - prev_head_lcn) as u16;
+            let delta1 = next_head_lcn.saturating_sub(lcn) as u16;
+            let advise: u16 = 2; // NONHEAD
+            out.extend_from_slice(&advise.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // di_clusterofs = 0
+            out.extend_from_slice(&delta0.to_le_bytes()); // di_u.delta[0]
+            out.extend_from_slice(&delta1.to_le_bytes()); // di_u.delta[1]
+        }
+    }
+    out
+}
+
 fn build_superblock_block(
     root_nid: u16,
     inos: u64,
@@ -419,6 +699,7 @@ fn build_superblock_block(
     blocks: u32,
     uuid_str: &str,
     volume_name: &str,
+    feature_incompat: u32,
 ) -> Result<[u8; BLOCK_SIZE_USIZE]> {
     let mut blk = [0u8; BLOCK_SIZE_USIZE];
     let sb = &mut blk[EROFS_SUPER_OFFSET as usize..EROFS_SUPER_OFFSET as usize + 128];
@@ -441,6 +722,11 @@ fn build_superblock_block(
     let vol_bytes = volume_name.as_bytes();
     let vlen = vol_bytes.len().min(16);
     sb[64..64 + vlen].copy_from_slice(&vol_bytes[..vlen]);
+    sb[80..84].copy_from_slice(&feature_incompat.to_le_bytes());
+    if feature_incompat & EROFS_FEATURE_INCOMPAT_ZERO_PADDING != 0 {
+        // Set lz4_max_distance = 65535 (required for kernel lz4_0padding compatibility).
+        sb[84..86].copy_from_slice(&65535u16.to_le_bytes());
+    }
 
     let csum = crc32c_raw(&blk[EROFS_SUPER_OFFSET as usize..]);
     blk[EROFS_SUPER_OFFSET as usize + 4..EROFS_SUPER_OFFSET as usize + 8]
@@ -461,7 +747,7 @@ fn encode_inode(entry: &PlannedEntry, build_time: u64) -> Vec<u8> {
     } else {
         EROFS_INODE_LAYOUT_COMPACT
     };
-    let i_format = ver | (EROFS_INODE_FLAT_PLAIN << 1);
+    let i_format = ver | (entry.layout << 1);
 
     let mut out = Vec::with_capacity(entry.inode_size as usize + entry.xattr_ibody.len());
     if !entry.use_extended_inode {
@@ -499,6 +785,13 @@ fn encode_inode(entry: &PlannedEntry, build_time: u64) -> Vec<u8> {
     }
 
     out.extend_from_slice(&entry.xattr_ibody);
+    if !entry.z_index_bytes.is_empty() {
+        let aligned = align_up(out.len() as u64, 8) as usize;
+        if aligned > out.len() {
+            out.resize(aligned, 0);
+        }
+        out.extend_from_slice(&entry.z_index_bytes);
+    }
     out
 }
 

@@ -20,7 +20,7 @@ use opreker::diag::{
     patch_cil_mlstrustedobject, run_brightness_test, run_fp_test,
 };
 use opreker::erofs::{dump_erofs_path, is_empty_or_zero_image, is_erofs_image, unpack_erofs};
-use opreker::erofs_writer::repack_erofs_pure;
+use opreker::erofs_writer::{repack_erofs_lz4_pure, repack_erofs_pure};
 use opreker::extract::{extract_partitions, is_partition_all_holes};
 use opreker::lp::{LpMetadata, LpPartition};
 use opreker::merge::{MergeOptions, PropStrategy, merge_partitions};
@@ -29,7 +29,7 @@ use opreker::prop::{
     apply_prop_edits, edit_interactive, find_prop_lines, get_prop_value, read_prop_content,
     scan_prop_files, write_prop_surgical,
 };
-use opreker::repack::{repack_erofs, RepackOptions};
+use opreker::repack::RepackOptions;
 use opreker::scan::scan_workspace;
 use opreker::sparse::ImageMap;
 use opreker::{Error, Result};
@@ -459,10 +459,10 @@ fn repack_single_dir(src_dir: &Path, out_override: Option<PathBuf>, cfg: &Repack
         auto_selinux: cfg.auto_selinux,
     };
 
-    let use_external = matches!(cfg.compressor.as_deref(), Some(c) if c != "none" && c != "pure");
-    let mode_label = if use_external { "mkfs.erofs" } else { "pure-rust" };
-    let report = if use_external {
-        repack_erofs(&rootfs_dir, &meta_path, &opts)?
+    let use_lz4 = matches!(cfg.compressor.as_deref(), Some(c) if c != "none" && c != "pure");
+    let mode_label = if use_lz4 { "pure-rust lz4" } else { "pure-rust" };
+    let report = if use_lz4 {
+        repack_erofs_lz4_pure(&rootfs_dir, &meta_path, &opts)?
     } else {
         repack_erofs_pure(&rootfs_dir, &meta_path, &opts)?
     };
@@ -793,7 +793,7 @@ fn cmd_debloat(cfg: DebloatArgs) -> Result<()> {
             if comp == "none" || comp == "pure" {
                 repack_erofs_pure(&tmp_rootfs, &tmp_meta, &opts)?;
             } else {
-                repack_erofs(&tmp_rootfs, &tmp_meta, &opts)?;
+                repack_erofs_lz4_pure(&tmp_rootfs, &tmp_meta, &opts)?;
             }
             fs::rename(&tmp_img, &target_out)?;
             Ok(fs::metadata(&target_out)?.len())
@@ -1481,7 +1481,7 @@ fn cmd_merge(cfg: MergeArgs) -> Result<()> {
         let out_path = cfg
             .out_img
             .unwrap_or_else(|| workspace.join(format!("{name}.img")));
-        let use_external =
+        let use_lz4 =
             matches!(cfg.compressor.as_deref(), Some(c) if c != "none" && c != "pure");
         let repack_opts = RepackOptions {
             out_path,
@@ -1489,13 +1489,13 @@ fn cmd_merge(cfg: MergeArgs) -> Result<()> {
             compressor: cfg.compressor,
             auto_selinux: true,
         };
-        let repack_report = if use_external {
-            repack_erofs(&rootfs_dir, &meta_path, &repack_opts)?
+        let repack_report = if use_lz4 {
+            repack_erofs_lz4_pure(&rootfs_dir, &meta_path, &repack_opts)?
         } else {
             repack_erofs_pure(&rootfs_dir, &meta_path, &repack_opts)?
         };
-        let mode_label = if use_external {
-            "mkfs.erofs"
+        let mode_label = if use_lz4 {
+            "pure-rust lz4"
         } else {
             "pure-rust"
         };
@@ -2507,9 +2507,9 @@ fn print_usage() {
          \n\
          Repack options:\n\
            -o, --out <file.img>     Output EROFS image path\n\
-           -z, --compressor <expr>  Default: pure-rust uncompressed; pass e.g. lz4hc,level=9 to use mkfs.erofs\n\
-               --compact            Shorthand for -z lz4hc,level=9 (shrink to actual compressed size)\n\
-           -j, --jobs <n>           Worker threads when using mkfs.erofs (default: auto)\n\
+           -z, --compressor <expr>  Default: pure-rust uncompressed; pass lz4 (or --compact) for parallel pure-Rust LZ4\n\
+               --compact            Shorthand for -z lz4 (shrink with pure-Rust parallel LZ4)\n\
+           -j, --jobs <n>           Worker threads for parallel LZ4 compression (default: auto)\n\
                --no-auto-selinux    Skip auto SELinux labeling on newly added files\n\
          \n\
          Debloat options:\n\

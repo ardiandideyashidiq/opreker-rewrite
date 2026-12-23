@@ -5,7 +5,7 @@ Pure-Rust Android `super.img` / EROFS toolkit and port-ROM debugging CLI.
 ## Project & Build
 - **Language**: Rust (edition 2024), linked with `mold` via [.cargo/config.toml](.cargo/config.toml) (`clang` + `-fuse-ld=/usr/bin/mold`).
 - **Dependencies**: `tracing`, `tracing-subscriber` (`env-filter`), `indicatif`, `rayon` (parallel bulk loops), `lz4_flex` (legacy LZ4 EROFS reader), `zip` (`deflate`, APK inspection), and `adb_client` (`--no-default-features`, pure-Rust ADB server client with CLI fallback).
-- **External tools** (fallback / high-effort formats only): `mkfs.erofs` (compressed LZ4HC repack), `fsck.erofs` / `dump.erofs` (full extraction & compact v3 / non-LZ4 fallback), `apktool` / `zipalign` / `apksigner` / `keytool` (APK rebuild & signing), `aapt2` (badging/resources fallback only), `adb` CLI (fallback when `adb_client` cannot connect).
+- **External tools** (non-EROFS fallback / rebuild only): `apktool` / `zipalign` / `apksigner` / `keytool` (APK rebuild & signing), `aapt2` (badging/resources fallback only), `adb` CLI (fallback when `adb_client` cannot connect). Zero external EROFS binaries (`fsck.erofs`, `dump.erofs`, `mkfs.erofs` fully dropped).
 - **Logging**: `tracing` writes to `stderr` (`RUST_LOG=info|debug|warn|off`). `indicatif` progress bars/spinners also render to `stderr` so `stdout` stays pipe-safe.
 - **Verify changes with**:
   ```bash
@@ -16,9 +16,10 @@ Pure-Rust Android `super.img` / EROFS toolkit and port-ROM debugging CLI.
 - `src/sparse.rs` — Android sparse image parser (`RAW`, `FILL`, `DONT_CARE`, `CRC32`) + raw fallback.
 - `src/lp.rs` — Logical Partition (LP) metadata parser.
 - `src/extract.rs` — Parallel `super.img` partition extractor (`copy_file_range` + sparse holes; skips all-zero/`DONT_CARE` placeholders by default).
-- `src/erofs.rs` — Pure-Rust EROFS metadata scanner (`uid`, `gid`, `mode`, `mtime`, `security.selinux`, xattrs), `is_empty_or_zero_image()`, and `dump_erofs_path()`.
-- `src/erofs_writer.rs` — Pure-Rust uncompressed EROFS writer (CRC32C `sb_csum`, compact/extended inodes, inline xattrs, sorted flat-plain dirs).
-- `src/repack.rs` — Auto SELinux/permission resolver + optional `mkfs.erofs --tar=f` compressed repacker.
+- `src/erofs.rs` — Pure-Rust EROFS metadata scanner & parallel `rayon` unpacker (`uid`, `gid`, `mode`, `mtime`, `security.selinux`, xattrs), `is_empty_or_zero_image()`, and `dump_erofs_path()`.
+- `src/erofs_zmap.rs` — Pure-Rust `z_erofs` VLE extent mapper and LZ4 `lz4_0padding` decompressor (Layout `1` legacy & Layout `3` compact 4B/2B + `BIG_PCLUSTER`).
+- `src/erofs_writer.rs` — Pure-Rust uncompressed & parallel `rayon` VLE LZ4 (`lz4_0padding`, Layout `1`) EROFS writer (CRC32C `sb_csum`, compact/extended inodes, inline xattrs, sorted flat-plain dirs).
+- `src/repack.rs` — Auto SELinux/permission resolver & shared repack types.
 - `src/debloat.rs` — Unpack-free APK scanner (groups by deepest `app`/`priv-app`/`overlay` dir, incl. `/operator/app/<App>/`), raw `termios` TUI, surgical unlink/restore, and `debloated/<partition>/<path>` backup.
 - `src/prop.rs` — Unpack-free `.prop` scanner, interactive (`$VISUAL`/`$EDITOR`/`nano`/`vi`) & non-interactive editor, and surgical block-append writer.
 - `src/merge.rs` — Parallel partition merger into `extracted/<target>/` with idempotent `import /<mount>/etc/build.prop` lines.

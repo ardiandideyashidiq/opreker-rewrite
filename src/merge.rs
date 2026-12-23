@@ -10,7 +10,6 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 use indicatif::{MultiProgress, ProgressBar};
@@ -215,23 +214,8 @@ pub fn merge_partitions(
                     let dest = rootfs_ref.join(mount_name);
                     fs::create_dir_all(&dest)?;
 
-                    let status = Command::new("fsck.erofs")
-                        .arg("--no-preserve-owner")
-                        .arg("--overwrite")
-                        .arg("-d0")
-                        .arg(format!("--extract={}", dest.display()))
-                        .arg(img_path)
-                        .status()
-                        .map_err(|err| {
-                            Error::InvalidFormat(format!("failed to run fsck.erofs: {err}"))
-                        })?;
+                    crate::erofs::dump_erofs_path(img_path, "/", &dest)?;
                     pb.finish_and_clear();
-                    if !status.success() {
-                        return Err(Error::InvalidFormat(format!(
-                            "fsck.erofs failed on {} (status {status})",
-                            img_path.display()
-                        )));
-                    }
 
                     let has_prop = dest.join("etc/build.prop").is_file();
                     local.push((mount_name.clone(), img_path.clone(), entries, has_prop));

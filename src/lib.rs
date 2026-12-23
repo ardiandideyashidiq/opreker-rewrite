@@ -6,6 +6,7 @@ pub mod debloat;
 pub mod diag;
 pub mod erofs;
 pub mod erofs_writer;
+pub mod erofs_zmap;
 pub mod extract;
 pub mod json;
 pub mod lp;
