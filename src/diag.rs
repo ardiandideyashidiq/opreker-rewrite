@@ -402,6 +402,92 @@ pub fn patch_cil_mlstrustedobject(
     })
 }
 
+/// Idempotently append raw CIL statements (e.g. `(dontaudit ...)`) to a SELinux CIL file.
+pub fn patch_cil_append_lines(
+    cil_path: &Path,
+    out_path: &Path,
+    lines_to_add: &[String],
+    backup_dir: Option<&Path>,
+) -> Result<CilPatchReport> {
+    if lines_to_add.is_empty() {
+        return Err(Error::InvalidFormat("no CIL lines provided".into()));
+    }
+    let content = fs::read_to_string(cil_path)?;
+    let existing: BTreeSet<&str> = content.lines().collect();
+    let mut added_types = Vec::new();
+    for raw in lines_to_add {
+        let line = raw.trim();
+        if line.is_empty() || existing.contains(line) || added_types.iter().any(|a| a == line) {
+            continue;
+        }
+        added_types.push(line.to_string());
+    }
+
+    let backup_path = if !added_types.is_empty() {
+        if let Some(dir) = backup_dir {
+            fs::create_dir_all(dir)?;
+            let fname = cil_path.file_name().unwrap_or_default();
+            let dest = dir.join(fname);
+            fs::copy(cil_path, &dest)?;
+            Some(dest)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if !added_types.is_empty() || out_path != cil_path {
+        let mut out_text = content.clone();
+        if !added_types.is_empty() {
+            if !out_text.is_empty() && !out_text.ends_with('\n') {
+                out_text.push('\n');
+            }
+            for line in &added_types {
+                out_text.push_str(line);
+                out_text.push('\n');
+            }
+        }
+        fs::write(out_path, out_text)?;
+    }
+
+    Ok(CilPatchReport {
+        out_path: out_path.to_path_buf(),
+        backup_path,
+        added_types,
+    })
+}
+
+/// Produce a compact pure-Rust line-level diff between two UTF-8 text files.
+pub fn diff_text_files(path_a: &Path, path_b: &Path) -> Result<Vec<String>> {
+    let a = fs::read_to_string(path_a)?;
+    let b = fs::read_to_string(path_b)?;
+    let la: Vec<&str> = a.lines().collect();
+    let lb: Vec<&str> = b.lines().collect();
+    let max_len = la.len().max(lb.len());
+    let mut out = Vec::new();
+    for i in 0..max_len {
+        match (la.get(i), lb.get(i)) {
+            (Some(x), Some(y)) if x == y => {}
+            (Some(x), Some(y)) => {
+                out.push(format!("@@ line {} @@", i + 1));
+                out.push(format!("-{x}"));
+                out.push(format!("+{y}"));
+            }
+            (Some(x), None) => {
+                out.push(format!("@@ line {} @@", i + 1));
+                out.push(format!("-{x}"));
+            }
+            (None, Some(y)) => {
+                out.push(format!("@@ line {} @@", i + 1));
+                out.push(format!("+{y}"));
+            }
+            (None, None) => {}
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

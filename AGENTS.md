@@ -4,8 +4,8 @@ Pure-Rust Android `super.img` / EROFS toolkit and port-ROM debugging CLI.
 
 ## Project & Build
 - **Language**: Rust (edition 2024), linked with `mold` via [.cargo/config.toml](.cargo/config.toml) (`clang` + `-fuse-ld=/usr/bin/mold`).
-- **Dependencies**: only `tracing`, `tracing-subscriber` (`env-filter`), and `indicatif`. Keep all binary/format parsers (`sparse`, `lp`, `erofs`, `erofs_writer`, `json`, `prop`, `debloat`, `merge`, `patch_apk`, `scan`) dependency-free.
-- **External tools** (used only where needed): `fsck.erofs` / `dump.erofs` / `mkfs.erofs` (compressed EROFS), `apktool` / `aapt2` / `zipalign` / `apksigner` / `keytool` (APK RRO patching), `adb` (live device debugging).
+- **Dependencies**: `tracing`, `tracing-subscriber` (`env-filter`), `indicatif`, `rayon` (parallel bulk loops), `lz4_flex` (legacy LZ4 EROFS reader), `zip` (`deflate`, APK inspection), and `adb_client` (`--no-default-features`, pure-Rust ADB server client with CLI fallback).
+- **External tools** (fallback / high-effort formats only): `mkfs.erofs` (compressed LZ4HC repack), `fsck.erofs` / `dump.erofs` (full extraction & compact v3 / non-LZ4 fallback), `apktool` / `zipalign` / `apksigner` / `keytool` (APK rebuild & signing), `aapt2` (badging/resources fallback only), `adb` CLI (fallback when `adb_client` cannot connect).
 - **Logging**: `tracing` writes to `stderr` (`RUST_LOG=info|debug|warn|off`). `indicatif` progress bars/spinners also render to `stderr` so `stdout` stays pipe-safe.
 - **Verify changes with**:
   ```bash
@@ -22,7 +22,8 @@ Pure-Rust Android `super.img` / EROFS toolkit and port-ROM debugging CLI.
 - `src/debloat.rs` — Unpack-free APK scanner (groups by deepest `app`/`priv-app`/`overlay` dir, incl. `/operator/app/<App>/`), raw `termios` TUI, surgical unlink/restore, and `debloated/<partition>/<path>` backup.
 - `src/prop.rs` — Unpack-free `.prop` scanner, interactive (`$VISUAL`/`$EDITOR`/`nano`/`vi`) & non-interactive editor, and surgical block-append writer.
 - `src/merge.rs` — Parallel partition merger into `extracted/<target>/` with idempotent `import /<mount>/etc/build.prop` lines.
-- `src/adb.rs` — `adb` orchestration (`status`, `mount`, `unmount`, `restart [--lights]`, `resetprop`).
+- `src/adb.rs` — Pure-Rust `adb_client` orchestration with `adb` CLI fallback (`status`, `mount`, `unmount`, `restart [--lights]`, `resetprop`, `avc`, `logcat`, `tombstone`, `ui`, `launcher`, `sepolicy`, `audit`).
+- `src/apk_meta.rs` — Pure-Rust APK reader (`zip` + binary AXML + `resources.arsc` badging, `xmltree`, string & key dumps).
 - `src/scan.rs` — Port-ROM mismatch scanner (identity, Transsion 4095 backlight props, optical FP props, RRO brightness collisions).
 - `src/patch_apk.rs` — Pure-Rust XML resource stripper + `apktool` rebuild + `zipalign` + `apksigner`.
 - `src/diag.rs` — Live hardware tests (`test-brightness`, `test-fp`), `archive-fix`, and pure-Rust `strings` search.
@@ -64,9 +65,9 @@ workspace/x670/
   ```bash
   opreker unpack <partition.img | dir>
   ```
-- **Repack** (default: fast pure-Rust uncompressed; use `-z lz4hc,level=9` via `mkfs.erofs` when fitting tight `super` budgets):
+- **Repack** (default: fast pure-Rust uncompressed; use `--compact` or `-z lz4hc,level=9` via `mkfs.erofs` when fitting tight `super` budgets; pass `extracted/` to batch-repack all partitions):
   ```bash
-  opreker repack <workspace>/extracted/<partition | > [-z lz4hc,level=9] [-o <out.img | out_dir>]
+  opreker repack <workspace>/extracted/<partition | > [--compact | -z lz4hc,level=9] [-o <out.img | out_dir>]
   ```
 - **Extract single file/dir without full unpack**:
   ```bash
@@ -74,9 +75,9 @@ workspace/x670/
   ```
 
 ### Debloat, Restore & Merge
-- **Debloat** (unpack-free TUI, backs up removed dirs to `debloated/<partition>/<path>`, saves `config/<stem>/debloat.json`, replaces image in place):
+- **Debloat** (unpack-free on `.img`, or `rayon` parallel scan on `extracted/` with cached labels in `config/debloat_labels.json` and always-on type-to-filter TUI using `Tab` to select; backs up removed dirs to `debloated/<partition>/<path>`, saves `config/<stem>/debloat.json`):
   ```bash
-  opreker debloat <partition.img> [--list] [-r <app|path>]... [--compact [-z lz4hc,level=9]] [--punch-holes]
+  opreker debloat <partition.img | extracted/> [--list] [-r <app|path>]... [--compact [-z lz4hc,level=9]] [--punch-holes]
   ```
   - Use `--compact` to physically shrink the `.img` after surgical unlink (pressing `Enter` with nothing selected still compacts).
   - Never use `--punch-holes` or `--compact` if you still need surgical `nid`-based `restore`.
@@ -91,13 +92,13 @@ workspace/x670/
   - **Never** delete empty `tr_*` mount-point dirs from `extracted/system_a/` — Android `init` mounts them at boot.
 
 ### Property Editing
-- **Unpack-free `.prop` inspection/edit** (interactive `nano`/`$EDITOR` when no query/edit flag is passed):
+- **`.prop` inspection/edit** (works unpack-free on EROFS `.img` AND directly on plain `extracted/.../*.prop` files; interactive `nano`/`$EDITOR` when no query/edit flag is passed):
   ```bash
   opreker prop --list <partition.img>
-  opreker prop --find <text> <partition.img>
-  opreker prop --get <key> <partition.img>
-  opreker prop --set k=v --append "k2=v2" --remove <key> <partition.img>
-  opreker prop <partition.img>
+  opreker prop --find <text> <partition.img | file.prop>
+  opreker prop --get <key> <partition.img | file.prop>
+  opreker prop --set k=v --append "k2=v2" --remove <key> <partition.img | file.prop>
+  opreker prop <partition.img | file.prop>
   ```
   - Surgical writer appends uncompressed block(s) at `sb.blocks` and repoints only the `.prop` inode (`FLAT_PLAIN`), preserving `nid`, `uid`, `gid`, `mode`, `mtime`, and `security.selinux`. Refuses images with trailing AVB footers.
 
@@ -121,9 +122,17 @@ workspace/x670/
   opreker adb sepolicy [<rule>...] [--file <sepolicy.rule>]
   opreker adb audit [--markdown] [--save <path>]
   ```
-- **Patch SELinux CIL `mlstrustedobject`** (pure-Rust, idempotent):
+- **Patch SELinux CIL `mlstrustedobject` / `dontaudit`** (pure-Rust, idempotent):
   ```bash
-  opreker patch-cil <file.cil> --mlstrustedobject <type1,type2,...> [-o <out.cil>] [--backup-dir <dir>]
+  opreker patch-cil <file.cil> [--mlstrustedobject <type1,type2,...>] [--dontaudit "src tgt class perm"] [-o <out.cil>] [--backup-dir <dir>]
+  ```
+- **Pure-Rust APK resource/XML dump** (replaces `aapt2 dump resources` / `xmltree`):
+  ```bash
+  opreker apk-dump <file.apk> [--file <xml>] [--strings [--filter <text>]]
+  ```
+- **Pure-Rust line-level diff** (for `.prop`/`.cil`/config files):
+  ```bash
+  opreker diff <file_a> <file_b>
   ```
 - **Patch RRO/APK resources** (strip XML + `public.xml` entries, rebuild, zipalign, sign):
   ```bash
@@ -153,3 +162,7 @@ workspace/x670/
 7. **Dual `build.prop` imports**: when merging `tr_*` partitions into `system_a`, use native `import /tr_<name>/etc/build.prop` lines — never copy prop lines inline.
 8. **Empty/partial regional `super.img`**: Transsion regional super images (e.g. `global/super.img`) mark non-regional partitions as `DONT_CARE` zero holes (`0.00 MiB` allocated, `0x0` magic). `opreker` handles them cleanly by skipping on `unpack` and warning on `debloat`/`prop`/`dump`.
 9. **Always document, archive, and sync every verified fix**: after verifying a fix works live via `adb`, write a 5W + 1H debugging note in `debugging/docs/<fix-name>.md`, apply the corresponding edit into `extracted/<partition>/`, and run `opreker archive-fix` to save unmodified and patched copies under `debugging/archives/<fix-name>/{stock,edited}/`.
+10. **Wi-Fi HAL `SIGABRT` on enable**: `ro.tran_wifi_sar.support=1` in `tr_product/etc/build.prop` crashes `android.hardware.wifi@1.0-service-lazy` in `convertHidlTxPowerScenarioToLegacy_1_2`. Set `ro.tran_wifi_sar.support=0` (and `ro.tran_drop_sar.support=0`). Because `services.jar` caches it at startup, `resetprop` requires `opreker adb restart`.
+11. **Missing home screen / reversed default page**: check `launcher.db` and `mmkv.default` (`workspace_screen_order_array`) under `/data/user_de/0/com.transsion.hilauncher/` before blaming SELinux. Use `opreker adb launcher --reset-state` to rebuild `[0, 1]`.
+12. **Silence absent Android 15 vendor HAL probes with `dontaudit`**: Android 15 probes optional AIDL HALs absent on stock Android 12 `vendor_a` (`IMBrain`, `IHap`, `IAidlStorage`, `IBluetoothAudioProviderFactory`). Use scoped `dontaudit` rules (with `_31_0` suffixes in `vendor_sepolicy.cil`) — never `allow ... default_android_service:find`.
+13. **Battery capacity & About Phone labels live in RRO overlays**: `product_a/overlay/framework-res__prd_cm6...apk` sets `battery.capacity=5200` (replace `res/xml/power_profile.xml` with stock X670 `5000`); `product_a/overlay/TranSettingsApkResOverlay/TranSettingsApkResOverlay.apk` sets `cpu_rate_cores` (`Helio G96`), `back_camera_pixel` (`50M TRIPLE Camera`), and `front_camera_pixel` (`16M`). Reference dump: `/home/rd/Projects/android/kernel/x670/Infinix-Note-12-X670-13-11`.

@@ -10,12 +10,14 @@ use opreker::adb::{
     format_audit_markdown, inspect_tombstones, launcher_status, reset_launcher_state, reset_props,
     restart_framework, run_device_audit, unmount_file,
 };
+use opreker::apk_meta::{dump_apk_strings, dump_apk_xmltree};
 use opreker::debloat::{
     DebloatConfig, apply_extracted_debloat, apply_surgical_debloat, apply_surgical_restore,
     matches_target_query, scan_app_targets, scan_extracted_targets, select_targets_interactive,
 };
 use opreker::diag::{
-    archive_fix, grep_ascii_strings, patch_cil_mlstrustedobject, run_brightness_test, run_fp_test,
+    archive_fix, diff_text_files, grep_ascii_strings, patch_cil_append_lines,
+    patch_cil_mlstrustedobject, run_brightness_test, run_fp_test,
 };
 use opreker::erofs::{dump_erofs_path, is_empty_or_zero_image, is_erofs_image, unpack_erofs};
 use opreker::erofs_writer::repack_erofs_pure;
@@ -141,6 +143,8 @@ fn run() -> Result<()> {
         "scan" => cmd_scan(&args[1..]),
         "patch-apk" => cmd_patch_apk(&args[1..]),
         "patch-cil" => cmd_patch_cil(&args[1..]),
+        "apk-dump" => cmd_apk_dump(&args[1..]),
+        "diff" => cmd_diff(&args[1..]),
         "test-brightness" => cmd_test_brightness(&args[1..]),
         "test-fp" => cmd_test_fp(),
         "archive-fix" => cmd_archive_fix(&args[1..]),
@@ -1170,6 +1174,11 @@ fn parse_restore_args(args: &[String]) -> Result<RestoreArgs> {
 }
 
 fn cmd_prop(cfg: PropArgs) -> Result<()> {
+    if cfg.image_path.extension().and_then(|e| e.to_str()) == Some("prop")
+        && !is_erofs_image(&cfg.image_path)
+    {
+        return cmd_prop_plain_file(&cfg);
+    }
     if is_empty_or_zero_image(&cfg.image_path) {
         tracing::warn!(
             image = %cfg.image_path.display(),
@@ -1900,11 +1909,58 @@ fn cmd_adb(args: &[String]) -> Result<()> {
     }
 }
 
+fn cmd_prop_plain_file(cfg: &PropArgs) -> Result<()> {
+    let label = cfg.image_path.display().to_string();
+    let content = fs::read_to_string(&cfg.image_path)?;
+    if cfg.dump {
+        print!("{content}");
+        return Ok(());
+    }
+    let has_queries = !cfg.find.is_empty() || !cfg.get.is_empty();
+    let has_edits = !cfg.sets.is_empty() || !cfg.appends.is_empty() || !cfg.removes.is_empty();
+    if has_queries {
+        for q in &cfg.find {
+            for (ln, line) in find_prop_lines(&content, q) {
+                println!("{label}:{ln}:{line}");
+            }
+        }
+        for k in &cfg.get {
+            if let Some(v) = get_prop_value(&content, k) {
+                println!("{v}");
+            }
+        }
+        if !has_edits && !cfg.interactive {
+            return Ok(());
+        }
+    }
+    let new_content = if has_edits {
+        let (updated, _count) = apply_prop_edits(&content, &cfg.sets, &cfg.appends, &cfg.removes);
+        if updated == content {
+            println!("No changes made to {label}.");
+            return Ok(());
+        }
+        updated
+    } else {
+        match edit_interactive(&label, &content)? {
+            Some(c) => c,
+            None => {
+                println!("No changes made to {label}.");
+                return Ok(());
+            }
+        }
+    };
+    let out_path = cfg.out_path.as_deref().unwrap_or(&cfg.image_path);
+    fs::write(out_path, &new_content)?;
+    println!("Updated {}", out_path.display());
+    Ok(())
+}
+
 fn cmd_patch_cil(args: &[String]) -> Result<()> {
     let mut in_cil: Option<PathBuf> = None;
     let mut out_cil: Option<PathBuf> = None;
     let mut backup_dir: Option<PathBuf> = None;
     let mut mls_types = Vec::new();
+    let mut dontaudit_lines = Vec::new();
 
     let mut i = 0;
     while i < args.len() {
@@ -1934,6 +1990,21 @@ fn cmd_patch_cil(args: &[String]) -> Result<()> {
                     }
                 }
             }
+            "--dontaudit" => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| {
+                    Error::InvalidFormat("missing value for --dontaudit".into())
+                })?;
+                let parts: Vec<&str> = v.split_whitespace().collect();
+                if parts.len() == 4 {
+                    dontaudit_lines.push(format!(
+                        "(dontaudit {} {} ({} ({})))",
+                        parts[0], parts[1], parts[2], parts[3]
+                    ));
+                } else {
+                    dontaudit_lines.push(v.clone());
+                }
+            }
             flag if flag.starts_with('-') => {
                 return Err(Error::InvalidFormat(format!("unknown flag: {flag}")));
             }
@@ -1951,22 +2022,145 @@ fn cmd_patch_cil(args: &[String]) -> Result<()> {
 
     let in_cil = in_cil.ok_or_else(|| {
         Error::InvalidFormat(
-            "usage: opreker patch-cil <file.cil> --mlstrustedobject <type>... [-o <out.cil>] [--backup-dir <dir>]".into(),
+            "usage: opreker patch-cil <file.cil> [--mlstrustedobject t1,t2] [--dontaudit \"src tgt class perm\"] [-o <out.cil>] [--backup-dir <dir>]".into(),
         )
     })?;
     let out_cil = out_cil.unwrap_or_else(|| in_cil.clone());
-    let report = patch_cil_mlstrustedobject(&in_cil, &out_cil, &mls_types, backup_dir.as_deref())?;
-    if report.added_types.is_empty() {
-        println!("No changes needed (all requested types already in mlstrustedobject).");
-    } else {
-        println!(
-            "Patched {} (added to mlstrustedobject: {})",
-            report.out_path.display(),
-            report.added_types.join(", ")
-        );
+    let mut cur_src = in_cil.as_path();
+
+    if !mls_types.is_empty() {
+        let report = patch_cil_mlstrustedobject(cur_src, &out_cil, &mls_types, backup_dir.as_deref())?;
+        if report.added_types.is_empty() {
+            println!("No mlstrustedobject changes needed.");
+        } else {
+            println!(
+                "Patched {} (added to mlstrustedobject: {})",
+                report.out_path.display(),
+                report.added_types.join(", ")
+            );
+        }
+        if let Some(bak) = report.backup_path {
+            println!("  Backup: {}", bak.display());
+        }
+        cur_src = out_cil.as_path();
     }
-    if let Some(bak) = report.backup_path {
-        println!("  Backup: {}", bak.display());
+
+    if !dontaudit_lines.is_empty() {
+        let bak_dir = if mls_types.is_empty() { backup_dir.as_deref() } else { None };
+        let report = patch_cil_append_lines(cur_src, &out_cil, &dontaudit_lines, bak_dir)?;
+        if report.added_types.is_empty() {
+            println!("No dontaudit changes needed.");
+        } else {
+            println!(
+                "Patched {} (added {} dontaudit rule(s))",
+                report.out_path.display(),
+                report.added_types.len()
+            );
+            for l in &report.added_types {
+                println!("  + {l}");
+            }
+        }
+        if let Some(bak) = report.backup_path {
+            println!("  Backup: {}", bak.display());
+        }
+    }
+
+    if mls_types.is_empty() && dontaudit_lines.is_empty() {
+        return Err(Error::InvalidFormat(
+            "specify at least --mlstrustedobject or --dontaudit".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn cmd_apk_dump(args: &[String]) -> Result<()> {
+    let mut apk: Option<PathBuf> = None;
+    let mut inner_file: Option<String> = None;
+    let mut filter: Option<String> = None;
+    let mut show_strings = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--file" | "-f" => {
+                i += 1;
+                inner_file = Some(
+                    args.get(i)
+                        .ok_or_else(|| Error::InvalidFormat("missing value for --file".into()))?
+                        .clone(),
+                );
+            }
+            "--filter" | "-g" => {
+                i += 1;
+                filter = Some(
+                    args.get(i)
+                        .ok_or_else(|| Error::InvalidFormat("missing value for --filter".into()))?
+                        .clone(),
+                );
+            }
+            "--strings" => show_strings = true,
+            flag if flag.starts_with('-') => {
+                return Err(Error::InvalidFormat(format!("unknown flag: {flag}")));
+            }
+            positional => {
+                if apk.is_some() {
+                    return Err(Error::InvalidFormat(format!(
+                        "unexpected extra argument: {positional}"
+                    )));
+                }
+                apk = Some(PathBuf::from(positional));
+            }
+        }
+        i += 1;
+    }
+
+    let apk = apk.ok_or_else(|| {
+        Error::InvalidFormat(
+            "usage: opreker apk-dump <file.apk> [--file <xml>] [--strings [--filter <text>]]".into(),
+        )
+    })?;
+
+    if let Some(xml_path) = inner_file {
+        let tree = dump_apk_xmltree(&apk, &xml_path).ok_or_else(|| {
+            Error::InvalidFormat(format!("failed to decode '{xml_path}' in {}", apk.display()))
+        })?;
+        print!("{tree}");
+        return Ok(());
+    }
+
+    if show_strings || filter.is_some() {
+        for (name, val) in dump_apk_strings(&apk, filter.as_deref()) {
+            println!("string/{name} = {val:?}");
+        }
+        return Ok(());
+    }
+
+    if let Some((pkg, label)) = opreker::apk_meta::read_apk_badging(&apk) {
+        println!("package: {pkg}");
+        println!("label:   {label}");
+    } else {
+        return Err(Error::InvalidFormat(format!(
+            "failed to read APK metadata from {}",
+            apk.display()
+        )));
+    }
+    Ok(())
+}
+
+fn cmd_diff(args: &[String]) -> Result<()> {
+    let a = args
+        .first()
+        .ok_or_else(|| Error::InvalidFormat("usage: opreker diff <file_a> <file_b>".into()))?;
+    let b = args
+        .get(1)
+        .ok_or_else(|| Error::InvalidFormat("usage: opreker diff <file_a> <file_b>".into()))?;
+    let lines = diff_text_files(Path::new(a), Path::new(b))?;
+    if lines.is_empty() {
+        println!("Files are identical.");
+    } else {
+        for l in &lines {
+            println!("{l}");
+        }
     }
     Ok(())
 }
@@ -2296,7 +2490,9 @@ fn print_usage() {
            opreker adb <status|mount|unmount|restart|resetprop|avc|logcat|tombstone|ui|launcher|sepolicy|audit> [args]\n\
            opreker scan <workspace_dir>\n\
            opreker patch-apk <in.apk> --remove-res <name>... [-o <out.apk>] [--backup-dir <dir>]\n\
-           opreker patch-cil <file.cil> --mlstrustedobject <type>... [-o <out.cil>] [--backup-dir <dir>]\n\
+           opreker patch-cil <file.cil> [--mlstrustedobject <t1,t2>] [--dontaudit \"src tgt class perm\"] [-o <out.cil>]\n\
+           opreker apk-dump <file.apk> [--file <xml>] [--strings [--filter <text>]]\n\
+           opreker diff <file_a> <file_b>\n\
            opreker test-brightness [--steps 5,10,25,...] [--settle-ms 450]\n\
            opreker test-fp\n\
            opreker archive-fix <workspace> <name> --stock <file>... --edited <file>...\n\
