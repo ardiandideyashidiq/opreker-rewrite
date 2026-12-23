@@ -3,7 +3,6 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
-use std::process::{Command, Output};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -25,43 +24,51 @@ pub struct DeviceStatus {
     pub backlight_max: String,
 }
 
-/// Run an `adb` CLI command (used only as fallback when pure-Rust `adb_client` cannot connect).
-pub fn run_adb(args: &[&str]) -> Result<String> {
-    let output = Command::new("adb")
-        .args(args)
-        .output()
-        .map_err(|err| Error::InvalidFormat(format!("failed to run adb: {err}")))?;
-    check_output("adb", output)
-}
-
-/// Run a shell command on the device via pure-Rust `adb_client` (falls back to `adb` CLI).
+/// Run a shell command on the device via pure-Rust `adb_client` (zero external `adb` binary).
 pub fn adb_shell(cmd: &str) -> Result<String> {
-    if let Ok(device) = adb_client::server::ADBServer::default().get_device() {
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        if let Ok(status) = device.shell_command(cmd, Some(&mut stdout), Some(&mut stderr)) {
-            if matches!(status, None | Some(0)) {
-                return Ok(String::from_utf8_lossy(&stdout).trim().to_string());
-            }
-            let err_text = String::from_utf8_lossy(&stderr).trim().to_string();
-            return Err(Error::InvalidFormat(format!(
-                "adb shell failed ({status:?}): {err_text}"
-            )));
-        }
+    let device = adb_client::server::ADBServer::default()
+        .get_device()
+        .map_err(|e| Error::InvalidFormat(format!("adb_client failed to get device: {e}")))?;
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let status = device
+        .shell_command(cmd, Some(&mut stdout), Some(&mut stderr))
+        .map_err(|e| Error::InvalidFormat(format!("adb_client shell failed: {e}")))?;
+    if matches!(status, None | Some(0)) {
+        return Ok(String::from_utf8_lossy(&stdout).trim().to_string());
     }
-    run_adb(&["shell", cmd])
+    let err_text = String::from_utf8_lossy(&stderr).trim().to_string();
+    Err(Error::InvalidFormat(format!(
+        "adb shell failed ({status:?}): {err_text}"
+    )))
 }
 
-/// Push a local file to a remote device path via pure-Rust `adb_client` (falls back to `adb` CLI).
+/// Push a local file to a remote device path via pure-Rust `adb_client` (zero external `adb` binary).
 pub fn adb_push(local_path: &Path, remote_path: &str) -> Result<()> {
-    if let Ok(device) = adb_client::server::ADBServer::default().get_device()
-        && let Ok(mut file) = fs::File::open(local_path)
-        && device.push(&mut file, remote_path).is_ok()
+    let device = adb_client::server::ADBServer::default()
+        .get_device()
+        .map_err(|e| Error::InvalidFormat(format!("adb_client failed to get device: {e}")))?;
+    let mut file = fs::File::open(local_path)?;
+    device
+        .push(&mut file, remote_path)
+        .map_err(|e| Error::InvalidFormat(format!("adb_client push failed: {e}")))?;
+    Ok(())
+}
+
+/// Pull a remote device path to a local file via pure-Rust `adb_client` (zero external `adb` binary).
+pub fn adb_pull(remote_path: &str, local_path: &Path) -> Result<()> {
+    let device = adb_client::server::ADBServer::default()
+        .get_device()
+        .map_err(|e| Error::InvalidFormat(format!("adb_client failed to get device: {e}")))?;
+    if let Some(parent) = local_path.parent()
+        && !parent.as_os_str().is_empty()
     {
-        return Ok(());
+        fs::create_dir_all(parent)?;
     }
-    let local_str = local_path.to_string_lossy();
-    run_adb(&["push", local_str.as_ref(), remote_path])?;
+    let mut file = fs::File::create(local_path)?;
+    device
+        .pull(remote_path, &mut file)
+        .map_err(|e| Error::InvalidFormat(format!("adb_client pull failed: {e}")))?;
     Ok(())
 }
 
@@ -876,17 +883,6 @@ fn extract_xml_attr(attrs: &str, name: &str) -> Option<String> {
     let rest = &attrs[idx + needle.len()..];
     let end = rest.find('"')?;
     Some(rest[..end].to_string())
-}
-
-fn check_output(tool: &str, output: Output) -> Result<String> {
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        return Err(Error::InvalidFormat(format!(
-            "{tool} failed ({}): {stderr}",
-            output.status
-        )));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
 #[cfg(test)]

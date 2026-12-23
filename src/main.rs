@@ -149,6 +149,19 @@ fn run() -> Result<()> {
         "test-fp" => cmd_test_fp(),
         "archive-fix" => cmd_archive_fix(&args[1..]),
         "strings" => cmd_strings(&args[1..]),
+        "fsck" => cmd_fsck(&args[1..]),
+        "abx2xml" => cmd_abx2xml(&args[1..]),
+        "xml2abx" => cmd_xml2abx(&args[1..]),
+        "unzip" => cmd_unzip_cli(&args[1..]),
+        "file" => cmd_file_cli(&args[1..]),
+        "hash" => cmd_hash_cli(&args[1..]),
+        "grep" => cmd_grep_cli(&args[1..]),
+        "find" => cmd_find_cli(&args[1..]),
+        "zipalign" => cmd_zipalign_cli(&args[1..]),
+        "cert-info" => cmd_cert_info_cli(&args[1..]),
+        "dex-inject" => cmd_dex_inject_cli(&args[1..]),
+        "dex" => cmd_dex_cli(&args[1..]),
+        "fastboot" => cmd_fastboot_cli(&args[1..]),
         other => Err(Error::InvalidFormat(format!(
             "unknown subcommand '{other}' (run --help for usage)"
         ))),
@@ -2455,6 +2468,422 @@ fn cmd_strings(args: &[String]) -> Result<()> {
         println!("{h}");
     }
     Ok(())
+}
+
+fn cmd_fsck(args: &[String]) -> Result<()> {
+    if args.is_empty() {
+        return Err(Error::InvalidFormat("usage: opreker fsck <image.img>...".into()));
+    }
+    for a in args {
+        let p = Path::new(a);
+        let rep = opreker::erofs_fsck::fsck_erofs(p)?;
+        println!(
+            "OK {} (blocks={}, bsz={}, inodes={}, files={}, dirs={}, sb_csum={}) in {:.3}s",
+            rep.path.display(),
+            rep.blocks,
+            rep.block_size,
+            rep.inodes_checked,
+            rep.files_checked,
+            rep.dirs_checked,
+            match rep.sb_checksum_ok {
+                Some(true) => "ok",
+                Some(false) => "bad",
+                None => "disabled",
+            },
+            rep.elapsed.as_secs_f64()
+        );
+    }
+    Ok(())
+}
+
+fn cmd_abx2xml(args: &[String]) -> Result<()> {
+    let (inp, out) = parse_io_pair(args, "abx2xml")?;
+    let bytes = fs::read(&inp)?;
+    let xml = opreker::abx::abx_to_xml(&bytes)?;
+    match out {
+        Some(p) => fs::write(p, xml)?,
+        None => print!("{xml}"),
+    }
+    Ok(())
+}
+
+fn cmd_xml2abx(args: &[String]) -> Result<()> {
+    let (inp, out) = parse_io_pair(args, "xml2abx")?;
+    let xml = fs::read_to_string(&inp)?;
+    let abx = opreker::abx::xml_to_abx(&xml)?;
+    let dest = out.ok_or_else(|| Error::InvalidFormat("xml2abx requires -o <out.xml>".into()))?;
+    fs::write(dest, abx)?;
+    Ok(())
+}
+
+fn cmd_unzip_cli(args: &[String]) -> Result<()> {
+    if args.is_empty() {
+        return Err(Error::InvalidFormat(
+            "usage: opreker unzip <archive> [-l | <entry>... -o <dir>]".into(),
+        ));
+    }
+    let archive = PathBuf::from(&args[0]);
+    let mut list_only = false;
+    let mut out_dir: Option<PathBuf> = None;
+    let mut entries = Vec::new();
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-l" | "--list" => list_only = true,
+            "-o" | "--out" => {
+                i += 1;
+                out_dir = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| Error::InvalidFormat("missing -o value".into()))?,
+                ));
+            }
+            other => entries.push(other.to_string()),
+        }
+        i += 1;
+    }
+    opreker::fs_utils::cmd_unzip(&archive, list_only, &entries, out_dir.as_deref())
+}
+
+fn cmd_file_cli(args: &[String]) -> Result<()> {
+    if args.is_empty() {
+        return Err(Error::InvalidFormat("usage: opreker file <path>...".into()));
+    }
+    for a in args {
+        println!("{a}: {}", opreker::fs_utils::identify_file(Path::new(a))?);
+    }
+    Ok(())
+}
+
+fn cmd_hash_cli(args: &[String]) -> Result<()> {
+    if args.is_empty() {
+        return Err(Error::InvalidFormat("usage: opreker hash <path>...".into()));
+    }
+    for a in args {
+        println!("{}  {a}", opreker::fs_utils::sha256_file_hex(Path::new(a))?);
+    }
+    Ok(())
+}
+
+fn cmd_grep_cli(args: &[String]) -> Result<()> {
+    let mut ignore_case = false;
+    let mut pos = Vec::new();
+    for a in args {
+        if a == "-i" || a == "--ignore-case" {
+            ignore_case = true;
+        } else {
+            pos.push(a.clone());
+        }
+    }
+    if pos.len() < 2 {
+        return Err(Error::InvalidFormat("usage: opreker grep [-i] <pattern> <path>...".into()));
+    }
+    let pattern = &pos[0];
+    let paths: Vec<PathBuf> = pos[1..].iter().map(PathBuf::from).collect();
+    let _ = opreker::fs_utils::grep_paths(pattern, &paths, ignore_case)?;
+    Ok(())
+}
+
+fn cmd_find_cli(args: &[String]) -> Result<()> {
+    if args.is_empty() {
+        return Err(Error::InvalidFormat(
+            "usage: opreker find <dir> [--name <substr>] [--max-depth <n>]".into(),
+        ));
+    }
+    let root = PathBuf::from(&args[0]);
+    let mut name_filter: Option<String> = None;
+    let mut max_depth: Option<usize> = None;
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--name" => {
+                i += 1;
+                name_filter = args.get(i).cloned();
+            }
+            "--max-depth" => {
+                i += 1;
+                max_depth = args
+                    .get(i)
+                    .and_then(|s| s.parse::<usize>().ok());
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    opreker::fs_utils::find_paths(&root, name_filter.as_deref(), max_depth)
+}
+
+fn cmd_zipalign_cli(args: &[String]) -> Result<()> {
+    let mut page_align = false;
+    let mut align = 4u64;
+    let mut page_size = 4096u64;
+    let mut pos = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-p" | "--page-align" => page_align = true,
+            "-P" => {
+                i += 1;
+                page_size = args
+                    .get(i)
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .map(|kb| kb * 1024)
+                    .ok_or_else(|| Error::InvalidFormat("invalid -P value".into()))?;
+            }
+            "-a" | "--align" => {
+                i += 1;
+                align = args
+                    .get(i)
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .ok_or_else(|| Error::InvalidFormat("invalid -a value".into()))?;
+            }
+            other => pos.push(other.to_string()),
+        }
+        i += 1;
+    }
+    if pos.len() != 2 {
+        return Err(Error::InvalidFormat(
+            "usage: opreker zipalign [-p] [-P 4|16] [-a 4] <in.apk> <out.apk>".into(),
+        ));
+    }
+    let count = opreker::apk_align::zipalign(
+        Path::new(&pos[0]),
+        Path::new(&pos[1]),
+        align,
+        page_align,
+        page_size,
+    )?;
+    println!("Aligned {} ({count} entries padded) -> {}", pos[0], pos[1]);
+    Ok(())
+}
+
+fn cmd_cert_info_cli(args: &[String]) -> Result<()> {
+    let mut der_hex = false;
+    let mut apk: Option<PathBuf> = None;
+    for a in args {
+        if a == "--der-hex" {
+            der_hex = true;
+        } else if apk.is_none() {
+            apk = Some(PathBuf::from(a));
+        }
+    }
+    let apk = apk.ok_or_else(|| Error::InvalidFormat("usage: opreker cert-info <file.apk> [--der-hex]".into()))?;
+    let certs = opreker::apk_sign::extract_apk_certs(&apk)?;
+    if certs.is_empty() {
+        return Err(Error::InvalidFormat("no v2/v3 APK Signing Block certificates found".into()));
+    }
+    for c in certs {
+        println!(
+            "scheme={} id={:#x} der_len={} sha256={} java_hashcode={:08x}",
+            c.scheme,
+            c.block_id,
+            c.der.len(),
+            c.sha256_hex,
+            c.java_hashcode
+        );
+        if der_hex {
+            let mut h = String::with_capacity(c.der.len() * 2);
+            for b in &c.der {
+                h.push_str(&format!("{b:02x}"));
+            }
+            println!("der_hex={h}");
+        }
+    }
+    Ok(())
+}
+
+fn cmd_dex_inject_cli(args: &[String]) -> Result<()> {
+    let mut inp: Option<PathBuf> = None;
+    let mut out: Option<PathBuf> = None;
+    let mut replacements: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--replace" => {
+                i += 1;
+                let spec = args
+                    .get(i)
+                    .ok_or_else(|| Error::InvalidFormat("missing --replace <entry=file>".into()))?;
+                let (entry, file_path) = spec
+                    .split_once('=')
+                    .ok_or_else(|| Error::InvalidFormat("expected --replace <entry=file>".into()))?;
+                let data = fs::read(file_path)?;
+                replacements.push((entry.to_string(), data));
+            }
+            "-o" | "--out" => {
+                i += 1;
+                out = Some(PathBuf::from(
+                    args.get(i).ok_or_else(|| Error::InvalidFormat("missing -o value".into()))?,
+                ));
+            }
+            other if inp.is_none() => inp = Some(PathBuf::from(other)),
+            other => return Err(Error::InvalidFormat(format!("unexpected arg '{other}'"))),
+        }
+        i += 1;
+    }
+    let inp = inp.ok_or_else(|| {
+        Error::InvalidFormat("usage: opreker dex-inject <in.apk> --replace <entry=file>... -o <out.apk>".into())
+    })?;
+    let out = out.ok_or_else(|| Error::InvalidFormat("dex-inject requires -o <out.apk>".into()))?;
+    opreker::apk_sign::inject_zip_entries(&inp, &out, &replacements, true)?;
+    println!("Injected {} entry(s) into {}", replacements.len(), out.display());
+    Ok(())
+}
+
+fn cmd_dex_cli(args: &[String]) -> Result<()> {
+    if args.len() < 2 {
+        return Err(Error::InvalidFormat(
+            "usage: opreker dex <list-classes|find-refs|class-info|verify> <file.apk|.jar|.dex> [arg]".into(),
+        ));
+    }
+    let sub = args[0].as_str();
+    let path = Path::new(&args[1]);
+    let blobs = opreker::dex::load_dex_blobs(path)?;
+    match sub {
+        "verify" => {
+            for (name, bytes) in &blobs {
+                let dex = opreker::dex::DexFile::parse(name, bytes)?;
+                let stored = dex.stored_checksum();
+                let computed = dex.computed_checksum();
+                let ok = stored == computed;
+                println!(
+                    "{} {name} (ver={}, classes={}, methods={}, adler32={computed:#010x}{})",
+                    if ok { "OK" } else { "BAD" },
+                    dex.version,
+                    dex.class_defs.len(),
+                    dex.method_ids.len(),
+                    if ok {
+                        String::new()
+                    } else {
+                        format!(" != stored {stored:#010x}")
+                    }
+                );
+                if !ok {
+                    return Err(Error::InvalidFormat(format!("DEX checksum mismatch in {name}")));
+                }
+            }
+            Ok(())
+        }
+        "list-classes" => {
+            let pat = args.get(2).map(String::as_str).unwrap_or("");
+            for (name, bytes) in &blobs {
+                let dex = opreker::dex::DexFile::parse(name, bytes)?;
+                for cd in &dex.class_defs {
+                    if let Some(desc) = dex.type_name(cd.class_idx) {
+                        let cls = opreker::dex::DexFile::dotted_type(&desc);
+                        if pat.is_empty() || cls.contains(pat) {
+                            println!("{cls}");
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+        "class-info" => {
+            let target = args
+                .get(2)
+                .ok_or_else(|| Error::InvalidFormat("usage: opreker dex class-info <file> <class>".into()))?;
+            for (name, bytes) in &blobs {
+                let dex = opreker::dex::DexFile::parse(name, bytes)?;
+                for cd in &dex.class_defs {
+                    let Some(desc) = dex.type_name(cd.class_idx) else { continue };
+                    let cls = opreker::dex::DexFile::dotted_type(&desc);
+                    if &cls == target || cls.ends_with(target) {
+                        println!("{cls} ({name}):");
+                        for m in dex.class_methods(cd) {
+                            println!(
+                                "  {} {} (flags={:#x}, code_off={:#x})",
+                                if m.is_direct { "direct" } else { "virtual" },
+                                m.name,
+                                m.access_flags,
+                                m.code_off
+                            );
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+        "find-refs" => {
+            let query = args
+                .get(2)
+                .ok_or_else(|| Error::InvalidFormat("usage: opreker dex find-refs <file> <string>".into()))?;
+            for (name, bytes) in &blobs {
+                let dex = opreker::dex::DexFile::parse(name, bytes)?;
+                for (cls, method) in dex.find_string_refs(query) {
+                    println!("{name}: {cls}.{method}");
+                }
+            }
+            Ok(())
+        }
+        other => Err(Error::InvalidFormat(format!("unknown dex subcommand '{other}'"))),
+    }
+}
+
+fn cmd_fastboot_cli(args: &[String]) -> Result<()> {
+    let sub = args.first().map(String::as_str).unwrap_or("devices");
+    match sub {
+        "devices" => {
+            for serial in opreker::fastboot::list_devices() {
+                println!("{serial}\tfastboot");
+            }
+            Ok(())
+        }
+        "getvar" => {
+            let name = args
+                .get(1)
+                .ok_or_else(|| Error::InvalidFormat("usage: opreker fastboot getvar <name|all>".into()))?;
+            if name == "all" {
+                for (k, v) in opreker::fastboot::getvar_all()? {
+                    println!("{k}: {v}");
+                }
+            } else {
+                println!("{name}: {}", opreker::fastboot::getvar(name)?);
+            }
+            Ok(())
+        }
+        "flash" => {
+            if args.len() < 3 {
+                return Err(Error::InvalidFormat(
+                    "usage: opreker fastboot flash <partition> <image.img>".into(),
+                ));
+            }
+            let out = opreker::fastboot::flash(&args[1], Path::new(&args[2]))?;
+            if !out.trim().is_empty() {
+                println!("{out}");
+            }
+            println!("Flashed {} -> {}", args[2], args[1]);
+            Ok(())
+        }
+        "reboot" => {
+            let target = args.get(1).map(String::as_str).unwrap_or("");
+            let out = opreker::fastboot::reboot(target)?;
+            if !out.trim().is_empty() {
+                println!("{out}");
+            }
+            Ok(())
+        }
+        other => Err(Error::InvalidFormat(format!(
+            "unknown fastboot subcommand '{other}' (expected devices|getvar|flash|reboot)"
+        ))),
+    }
+}
+
+fn parse_io_pair(args: &[String], name: &str) -> Result<(PathBuf, Option<PathBuf>)> {
+    let mut inp: Option<PathBuf> = None;
+    let mut out: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "-o" || args[i] == "--out" {
+            i += 1;
+            out = Some(PathBuf::from(
+                args.get(i).ok_or_else(|| Error::InvalidFormat("missing -o value".into()))?,
+            ));
+        } else if inp.is_none() {
+            inp = Some(PathBuf::from(&args[i]));
+        }
+        i += 1;
+    }
+    let inp = inp.ok_or_else(|| Error::InvalidFormat(format!("usage: opreker {name} <in> [-o <out>]")))?;
+    Ok((inp, out))
 }
 
 fn auto_jobs() -> usize {

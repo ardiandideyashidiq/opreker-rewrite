@@ -3,7 +3,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use tracing::info;
 
@@ -207,32 +206,5 @@ fn find_apks_matching(dir: &Path, needle: &str) -> Vec<PathBuf> {
 }
 
 fn dump_brightness_resources(apk: &Path) -> BTreeSet<String> {
-    let found = crate::apk_meta::find_arsc_resource_names(apk, BRIGHTNESS_RES_PREFIXES);
-    if !found.is_empty() {
-        return found;
-    }
-    let mut fallback = BTreeSet::new();
-    let Ok(output) = Command::new("aapt2")
-        .arg("dump")
-        .arg("resources")
-        .arg(apk)
-        .output()
-    else {
-        return fallback;
-    };
-    if !output.status.success() {
-        return fallback;
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    for line in text.lines() {
-        if !line.trim_start().starts_with("resource ") {
-            continue;
-        }
-        for &res_name in BRIGHTNESS_RES_PREFIXES {
-            if line.contains(&format!("/{res_name}")) {
-                fallback.insert(res_name.to_string());
-            }
-        }
-    }
-    fallback
+    crate::apk_meta::find_arsc_resource_names(apk, BRIGHTNESS_RES_PREFIXES)
 }

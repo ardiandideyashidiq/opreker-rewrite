@@ -57,76 +57,36 @@ pub fn patch_apk_remove_resources(
     };
 
     let work = env::temp_dir().join(format!("opreker_patch_apk_{}", std::process::id()));
-    let decoded = work.join("decoded");
     let unsigned = work.join("unsigned.apk");
     let aligned = work.join("aligned.apk");
     let signed = work.join("signed.apk");
     let _ = fs::remove_dir_all(&work);
     fs::create_dir_all(&work)?;
 
-    let pb = spinner("decoding APK with apktool");
+    let pb = spinner("patching resources.arsc (pure-rust)");
     let result = (|| -> Result<usize> {
-        let dec = Command::new("apktool")
-            .args(["d", "-f"])
-            .arg(in_apk)
-            .arg("-o")
-            .arg(&decoded)
-            .output()
-            .map_err(|err| Error::InvalidFormat(format!("failed to run apktool: {err}")))?;
-        if !dec.status.success() {
-            return Err(Error::InvalidFormat(format!(
-                "apktool decode failed: {}",
-                String::from_utf8_lossy(&dec.stderr)
-            )));
-        }
-
         let targets: HashSet<&str> = remove_names.iter().map(String::as_str).collect();
-        let values_dir = decoded.join("res/values");
-        let mut removed_total = 0usize;
-        if values_dir.is_dir() {
-            for entry in fs::read_dir(&values_dir)? {
-                let path = entry?.path();
-                if path.extension().and_then(|e| e.to_str()) != Some("xml") {
-                    continue;
-                }
-                let text = fs::read_to_string(&path)?;
-                let (updated, count) = strip_named_xml_elements(&text, &targets);
-                if count > 0 {
-                    fs::write(&path, updated)?;
-                    removed_total += count;
-                }
-            }
-        }
+        let arsc_bytes = {
+            let f = fs::File::open(in_apk)?;
+            let mut z = zip::ZipArchive::new(f)
+                .map_err(|e| Error::InvalidFormat(format!("invalid apk: {e}")))?;
+            let mut entry = z
+                .by_name("resources.arsc")
+                .map_err(|_| Error::InvalidFormat("resources.arsc not found in APK".into()))?;
+            let mut buf = Vec::with_capacity(entry.size() as usize);
+            std::io::Read::read_to_end(&mut entry, &mut buf)?;
+            buf
+        };
+        let (patched_arsc, removed_total) = crate::apk_meta::strip_arsc_resources(&arsc_bytes, &targets);
+        crate::apk_sign::inject_zip_entries(
+            in_apk,
+            &unsigned,
+            &[("resources.arsc".to_string(), patched_arsc)],
+            true,
+        )?;
 
-        pb.set_message("rebuilding APK with apktool");
-        let bld = Command::new("apktool")
-            .arg("b")
-            .arg(&decoded)
-            .arg("-o")
-            .arg(&unsigned)
-            .output()
-            .map_err(|err| Error::InvalidFormat(format!("failed to run apktool build: {err}")))?;
-        if !bld.status.success() {
-            return Err(Error::InvalidFormat(format!(
-                "apktool build failed: {}",
-                String::from_utf8_lossy(&bld.stderr)
-            )));
-        }
-
-        pb.set_message("zipaligning APK");
-        let zipalign = find_sdk_tool("zipalign")?;
-        let za = Command::new(&zipalign)
-            .args(["-f", "-p", "4"])
-            .arg(&unsigned)
-            .arg(&aligned)
-            .output()
-            .map_err(|err| Error::InvalidFormat(format!("failed to run zipalign: {err}")))?;
-        if !za.status.success() {
-            return Err(Error::InvalidFormat(format!(
-                "zipalign failed: {}",
-                String::from_utf8_lossy(&za.stderr)
-            )));
-        }
+        pb.set_message("zipaligning APK (pure-rust)");
+        crate::apk_align::zipalign(&unsigned, &aligned, 4, true, 4096)?;
 
         pb.set_message("signing APK with apksigner");
         let ks = ensure_debug_keystore(&work)?;

@@ -380,6 +380,86 @@ fn parse_arsc_key_strings(data: &[u8]) -> Vec<String> {
     keys
 }
 
+/// Surgically disable named resource entries in `resources.arsc` by marking their
+/// `RES_TABLE_TYPE_TYPE` offset table slot as `NO_ENTRY` (`0xFFFFFFFF`).
+///
+/// Preserves chunk layout, string pools, resource IDs, and `AndroidManifest.xml` byte-identically
+/// without `apktool` or `aapt2`.
+pub fn strip_arsc_resources(data: &[u8], targets: &std::collections::HashSet<&str>) -> (Vec<u8>, usize) {
+    let mut out = data.to_vec();
+    if out.len() < 12 || le_u16(&out, 0) != RES_TABLE_TYPE || targets.is_empty() {
+        return (out, 0);
+    }
+    let header_size = le_u16(&out, 2) as usize;
+    let total_size = (le_u32(&out, 4) as usize).min(out.len());
+    let mut off = header_size;
+    let mut removed = 0usize;
+
+    while off + 8 <= total_size {
+        let ctype = le_u16(&out, off);
+        let chdr = le_u16(&out, off + 2) as usize;
+        let csize = le_u32(&out, off + 4) as usize;
+        if csize < 8 || off + csize > total_size {
+            break;
+        }
+        if ctype == RES_TABLE_PACKAGE_TYPE && csize >= chdr && chdr >= 288 {
+            let pkg_slice = &out[off..off + csize];
+            let key_strings_off = le_u32(pkg_slice, 276) as usize;
+            let mut target_keys = std::collections::HashSet::new();
+            if key_strings_off + 8 <= pkg_slice.len() {
+                let ksize = le_u32(pkg_slice, key_strings_off + 4) as usize;
+                if key_strings_off + ksize <= pkg_slice.len() {
+                    let keys = parse_string_pool(&pkg_slice[key_strings_off..key_strings_off + ksize]);
+                    for (idx, name) in keys.iter().enumerate() {
+                        if targets.contains(name.as_str()) {
+                            target_keys.insert(idx as u32);
+                        }
+                    }
+                }
+            }
+            if !target_keys.is_empty() {
+                let mut poff = off + chdr;
+                let pkg_end = off + csize;
+                while poff + 8 <= pkg_end {
+                    let ptype = le_u16(&out, poff);
+                    let phdr = le_u16(&out, poff + 2) as usize;
+                    let psize = le_u32(&out, poff + 4) as usize;
+                    if psize < 8 || poff + psize > pkg_end {
+                        break;
+                    }
+                    if ptype == RES_TABLE_TYPE_TYPE && psize >= phdr && phdr >= 20 {
+                        let entry_count = le_u32(&out, poff + 12) as usize;
+                        let entries_start = le_u32(&out, poff + 16) as usize;
+                        for entry_idx in 0..entry_count {
+                            let idx_off = poff + phdr + entry_idx * 4;
+                            if idx_off + 4 > poff + psize {
+                                break;
+                            }
+                            let rel = le_u32(&out, idx_off);
+                            if rel == u32::MAX {
+                                continue;
+                            }
+                            let key_off = poff + entries_start + (rel as usize) + 4;
+                            if key_off + 4 > poff + psize {
+                                continue;
+                            }
+                            let key_idx = le_u32(&out, key_off);
+                            if target_keys.contains(&key_idx) {
+                                out[idx_off..idx_off + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+                                removed += 1;
+                            }
+                        }
+                    }
+                    poff += psize;
+                }
+            }
+        }
+        off += csize;
+    }
+
+    (out, removed)
+}
+
 /// Resolve a string resource ID (`0xPPTTEEEE`) from `resources.arsc` using the first
 /// matching default (or any non-empty) string entry.
 pub fn resolve_arsc_string(data: &[u8], res_id: u32) -> Option<String> {

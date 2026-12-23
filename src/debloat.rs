@@ -11,7 +11,6 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, Instant};
 
 use tracing::info;
@@ -633,25 +632,10 @@ fn dir_stats_fs(dir: &Path) -> (usize, u64) {
 }
 
 fn extract_apk_badging(apk: &Path) -> (String, String) {
-    if let Some((pkg, label)) = crate::apk_meta::read_apk_badging(apk)
-        && (!pkg.is_empty() || !label.is_empty())
-    {
-        return (pkg, label);
-    }
-    let Ok(out) = Command::new("aapt2")
-        .args(["dump", "badging"])
-        .arg(apk)
-        .output()
-    else {
-        return (String::new(), String::new());
-    };
-    if !out.status.success() {
-        return (String::new(), String::new());
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    parse_aapt2_badging(&text)
+    crate::apk_meta::read_apk_badging(apk).unwrap_or_default()
 }
 
+#[cfg(test)]
 fn parse_aapt2_badging(text: &str) -> (String, String) {
     let mut pkg = String::new();
     let mut label = String::new();
