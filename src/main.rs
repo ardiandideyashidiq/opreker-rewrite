@@ -176,6 +176,9 @@ fn cmd_unpack(cfg: UnpackArgs) -> Result<()> {
     if cfg.target.is_dir() {
         return cmd_unpack_dir(&cfg);
     }
+    if is_logo_image(&cfg.target) {
+        return cmd_unpack_logo(&cfg);
+    }
     if is_empty_or_zero_image(&cfg.target) {
         tracing::warn!(
             image = %cfg.target.display(),
@@ -186,9 +189,6 @@ fn cmd_unpack(cfg: UnpackArgs) -> Result<()> {
             cfg.target.display()
         );
         return Ok(());
-    }
-    if is_logo_image(&cfg.target) {
-        return cmd_unpack_logo(&cfg);
     }
     if is_erofs_image(&cfg.target) {
         return cmd_unpack_erofs(&cfg);

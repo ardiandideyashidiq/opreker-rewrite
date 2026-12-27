@@ -547,52 +547,92 @@ fn candidate_dims_for_size(byte_len: usize) -> Vec<(usize, usize)> {
     cands
 }
 
-fn best_dim_for_sample(data: &[u8], cands: &[(usize, usize)]) -> Option<(u32, u32)> {
-    if cands.is_empty() {
-        return None;
-    }
-    if cands.len() == 1 {
-        return Some((cands[0].0 as u32, cands[0].1 as u32));
-    }
-    let mut best: Option<(f64, usize, usize)> = None;
-    for &(w, h) in cands {
-        let score = score_candidate_dim(data, w, h);
-        if best.is_none_or(|(b_score, _, _)| score < b_score) {
-            best = Some((score, w, h));
-        }
-    }
-    best.map(|(_, w, h)| (w as u32, h as u32))
-}
-
 fn detect_logo_dimensions(chunk_raws: &[Vec<u8>]) -> Vec<Option<(u32, u32)>> {
     let mut by_size: HashMap<usize, Vec<&[u8]>> = HashMap::new();
     for raw in chunk_raws {
         by_size.entry(raw.len()).or_default().push(raw.as_slice());
     }
-    let mut cands_by_size = HashMap::with_capacity(by_size.len());
-    let mut group_default = HashMap::with_capacity(by_size.len());
+    let mut group_default: HashMap<usize, Option<(u32, u32)>> =
+        HashMap::with_capacity(by_size.len());
     for (&sz, group) in &by_size {
         let cands = candidate_dims_for_size(sz);
-        let rep = group
+        if cands.is_empty() {
+            group_default.insert(sz, None);
+            continue;
+        }
+        if cands.len() == 1 {
+            group_default.insert(sz, Some((cands[0].0 as u32, cands[0].1 as u32)));
+            continue;
+        }
+        // Group consensus: every chunk of the same byte size shares one frame
+        // geometry. Vote across non-blank samples (using normalized row-delta
+        // score) so a few symmetric frames cannot flip the whole group (e.g.
+        // 2160x1200 vs 1080x2400).
+        let active: Vec<&[u8]> = group
             .iter()
             .copied()
-            .max_by_key(|d| byte_diversity(d))
-            .unwrap_or(&[]);
-        group_default.insert(sz, best_dim_for_sample(rep, &cands));
-        cands_by_size.insert(sz, cands);
+            .filter(|d| byte_diversity(d) > 1)
+            .collect();
+        let samples = if active.is_empty() {
+            group.as_slice()
+        } else {
+            active.as_slice()
+        };
+        let per_sample: Vec<(Option<usize>, Vec<f64>)> = samples
+            .par_iter()
+            .map(|sample| {
+                let mut scores = Vec::with_capacity(cands.len());
+                let mut sample_best: Option<(f64, usize)> = None;
+                for (i, &(w, h)) in cands.iter().enumerate() {
+                    let s = score_candidate_dim(sample, w, h);
+                    scores.push(s);
+                    if sample_best.is_none_or(|(bs, _)| s < bs) {
+                        sample_best = Some((s, i));
+                    }
+                }
+                (sample_best.map(|(_, i)| i), scores)
+            })
+            .collect();
+        let mut votes = vec![0usize; cands.len()];
+        let mut total_scores = vec![0.0f64; cands.len()];
+        for (winner, scores) in per_sample {
+            for (i, s) in scores.into_iter().enumerate() {
+                total_scores[i] += s;
+            }
+            if let Some(idx) = winner {
+                votes[idx] += 1;
+            }
+        }
+        let mut best: Option<(usize, f64, usize, usize)> = None;
+        for (i, &(w, h)) in cands.iter().enumerate() {
+            let v = votes[i];
+            let sum = total_scores[i];
+            if best.is_none_or(|(bv, bsum, _, _)| v > bv || (v == bv && sum < bsum)) {
+                best = Some((v, sum, w, h));
+            }
+        }
+        group_default.insert(sz, best.map(|(_, _, w, h)| (w as u32, h as u32)));
     }
 
-    chunk_raws
-        .par_iter()
-        .map(|raw| {
-            let sz = raw.len();
-            if sz / 4 >= 360 * 360 && byte_diversity(raw) > 1 {
-                best_dim_for_sample(raw, &cands_by_size[&sz])
-            } else {
-                group_default[&sz]
-            }
-        })
-        .collect()
+    // Detect 1-row fill lines whose pixel count equals the width of a
+    // multi-row asset in the same logo (e.g. a 224x1 line next to 224x12 waves).
+    let detected_widths: Vec<u32> = group_default
+        .values()
+        .flatten()
+        .filter(|&&(w, h)| h > 1 && w >= 64)
+        .map(|&(w, _)| w)
+        .collect();
+    for (&sz, dim) in &mut group_default {
+        if !sz.is_multiple_of(4) {
+            continue;
+        }
+        let px = sz / 4;
+        if let Some(&w) = detected_widths.iter().find(|&&w| w as usize == px) {
+            *dim = Some((w, 1));
+        }
+    }
+
+    chunk_raws.iter().map(|raw| group_default[&raw.len()]).collect()
 }
 
 fn write_png_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
@@ -655,14 +695,17 @@ fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
     }
 }
 
-fn decode_png_to_bgra(png: &[u8]) -> Result<Vec<u8>> {
+fn decode_png_to_bgra(png: &[u8]) -> Result<(Vec<u8>, u32, u32)> {
     if png.len() < 8 || png[..8] != PNG_SIG {
         return Err(Error::InvalidFormat("invalid PNG signature".into()));
     }
     let mut pos = 8usize;
     let mut width = 0usize;
     let mut height = 0usize;
+    let mut bit_depth = 0u8;
     let mut color_type = 0u8;
+    let mut plte: Vec<[u8; 3]> = Vec::new();
+    let mut trns: Vec<u8> = Vec::new();
     let mut idat = Vec::new();
 
     while pos + 12 <= png.len() {
@@ -693,14 +736,39 @@ fn decode_png_to_bgra(png: &[u8]) -> Result<Vec<u8>> {
                     chunk_data[6],
                     chunk_data[7],
                 ]) as usize;
-                let bit_depth = chunk_data[8];
+                bit_depth = chunk_data[8];
                 color_type = chunk_data[9];
                 let interlace = chunk_data[12];
-                if bit_depth != 8 || !matches!(color_type, 2 | 6) || interlace != 0 {
+                if interlace != 0 {
+                    return Err(Error::InvalidFormat(
+                        "interlaced PNG is not supported; please re-save as non-interlaced".into(),
+                    ));
+                }
+                let valid = matches!(
+                    (color_type, bit_depth),
+                    (0, 1 | 2 | 4 | 8 | 16)
+                        | (2, 8 | 16)
+                        | (3, 1 | 2 | 4 | 8)
+                        | (4, 8 | 16)
+                        | (6, 8 | 16)
+                );
+                if !valid {
                     return Err(Error::InvalidFormat(format!(
-                        "unsupported PNG (depth={bit_depth}, color={color_type}, interlace={interlace}); expected 8-bit RGB/RGBA non-interlaced"
+                        "unsupported PNG (depth={bit_depth}, color_type={color_type})"
                     )));
                 }
+            }
+            b"PLTE" => {
+                if !chunk_data.len().is_multiple_of(3) {
+                    return Err(Error::InvalidFormat("invalid PNG PLTE length".into()));
+                }
+                plte.clear();
+                for rgb in chunk_data.as_chunks::<3>().0 {
+                    plte.push(*rgb);
+                }
+            }
+            b"tRNS" => {
+                trns = chunk_data.to_vec();
             }
             b"IDAT" => idat.extend_from_slice(chunk_data),
             b"IEND" => break,
@@ -712,8 +780,40 @@ fn decode_png_to_bgra(png: &[u8]) -> Result<Vec<u8>> {
     if width == 0 || height == 0 || idat.is_empty() {
         return Err(Error::InvalidFormat("PNG missing IHDR or IDAT".into()));
     }
-    let bpp = if color_type == 6 { 4usize } else { 3usize };
-    let stride = width * bpp;
+    if color_type == 3 && plte.is_empty() {
+        return Err(Error::InvalidFormat(
+            "indexed PNG is missing PLTE palette chunk".into(),
+        ));
+    }
+
+    if color_type != 6 || bit_depth != 8 {
+        let mode = match color_type {
+            0 => "grayscale",
+            2 => "RGB",
+            3 => "indexed/palette",
+            4 => "grayscale+alpha",
+            6 => "RGBA",
+            _ => "unknown",
+        };
+        tracing::info!(
+            color_mode = mode,
+            bit_depth,
+            width,
+            height,
+            "auto-converting PNG to 8-bit BGRA"
+        );
+    }
+
+    let channels: usize = match color_type {
+        0 | 3 => 1,
+        2 => 3,
+        4 => 2,
+        6 => 4,
+        _ => unreachable!(),
+    };
+    let bits_per_pixel = channels * usize::from(bit_depth);
+    let filter_bpp = bits_per_pixel.div_ceil(8).max(1);
+    let stride = (width * bits_per_pixel).div_ceil(8);
     let raw = decompress_zlib(&idat)?;
     if raw.len() != height * (1 + stride) {
         return Err(Error::InvalidFormat(format!(
@@ -723,6 +823,23 @@ fn decode_png_to_bgra(png: &[u8]) -> Result<Vec<u8>> {
         )));
     }
 
+    let read_packed = |row: &[u8], x: usize, depth: u8| -> u8 {
+        let d = usize::from(depth);
+        let ppb = 8 / d;
+        let byte = row[x / ppb];
+        let shift = (ppb - 1 - (x % ppb)) * d;
+        let mask = (1u8 << d) - 1;
+        (byte >> shift) & mask
+    };
+    let scale_gray = |v: u8, depth: u8| -> u8 {
+        match depth {
+            1 => if v != 0 { 255 } else { 0 },
+            2 => v * 85,
+            4 => v * 17,
+            _ => v,
+        }
+    };
+
     let mut prev = vec![0u8; stride];
     let mut cur = vec![0u8; stride];
     let mut bgra = Vec::with_capacity(width * height * 4);
@@ -731,9 +848,13 @@ fn decode_png_to_bgra(png: &[u8]) -> Result<Vec<u8>> {
         let filter = row[0];
         let src = &row[1..];
         for i in 0..stride {
-            let left = if i >= bpp { cur[i - bpp] } else { 0 };
+            let left = if i >= filter_bpp { cur[i - filter_bpp] } else { 0 };
             let up = prev[i];
-            let up_left = if i >= bpp { prev[i - bpp] } else { 0 };
+            let up_left = if i >= filter_bpp {
+                prev[i - filter_bpp]
+            } else {
+                0
+            };
             cur[i] = match filter {
                 0 => src[i],
                 1 => src[i].wrapping_add(left),
@@ -747,24 +868,118 @@ fn decode_png_to_bgra(png: &[u8]) -> Result<Vec<u8>> {
                 }
             };
         }
-        if bpp == 4 {
-            for px in cur.as_chunks::<4>().0 {
-                bgra.push(px[2]); // B
-                bgra.push(px[1]); // G
-                bgra.push(px[0]); // R
-                bgra.push(px[3]); // A
+
+        match (color_type, bit_depth) {
+            (6, 8) => {
+                for px in cur.as_chunks::<4>().0 {
+                    bgra.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+                }
             }
-        } else {
-            for px in cur.as_chunks::<3>().0 {
-                bgra.push(px[2]); // B
-                bgra.push(px[1]); // G
-                bgra.push(px[0]); // R
-                bgra.push(255); // A
+            (6, 16) => {
+                for px in cur.as_chunks::<8>().0 {
+                    bgra.extend_from_slice(&[px[4], px[2], px[0], px[6]]);
+                }
             }
+            (2, 8) => {
+                let key = if trns.len() >= 6 {
+                    Some((trns[1], trns[3], trns[5]))
+                } else {
+                    None
+                };
+                for px in cur.as_chunks::<3>().0 {
+                    let a = if key == Some((px[0], px[1], px[2])) {
+                        0
+                    } else {
+                        255
+                    };
+                    bgra.extend_from_slice(&[px[2], px[1], px[0], a]);
+                }
+            }
+            (2, 16) => {
+                let key = if trns.len() >= 6 {
+                    Some((
+                        u16::from_be_bytes([trns[0], trns[1]]),
+                        u16::from_be_bytes([trns[2], trns[3]]),
+                        u16::from_be_bytes([trns[4], trns[5]]),
+                    ))
+                } else {
+                    None
+                };
+                for px in cur.as_chunks::<6>().0 {
+                    let r16 = u16::from_be_bytes([px[0], px[1]]);
+                    let g16 = u16::from_be_bytes([px[2], px[3]]);
+                    let b16 = u16::from_be_bytes([px[4], px[5]]);
+                    let a = if key == Some((r16, g16, b16)) { 0 } else { 255 };
+                    bgra.extend_from_slice(&[px[4], px[2], px[0], a]);
+                }
+            }
+            (4, 8) => {
+                for px in cur.as_chunks::<2>().0 {
+                    let g = px[0];
+                    bgra.extend_from_slice(&[g, g, g, px[1]]);
+                }
+            }
+            (4, 16) => {
+                for px in cur.as_chunks::<4>().0 {
+                    let g = px[0];
+                    bgra.extend_from_slice(&[g, g, g, px[2]]);
+                }
+            }
+            (0, 8) => {
+                let key = if trns.len() >= 2 { Some(trns[1]) } else { None };
+                for &g in &cur {
+                    let a = if key == Some(g) { 0 } else { 255 };
+                    bgra.extend_from_slice(&[g, g, g, a]);
+                }
+            }
+            (0, 16) => {
+                let key = if trns.len() >= 2 {
+                    Some(u16::from_be_bytes([trns[0], trns[1]]))
+                } else {
+                    None
+                };
+                for px in cur.as_chunks::<2>().0 {
+                    let g16 = u16::from_be_bytes([px[0], px[1]]);
+                    let g = px[0];
+                    let a = if key == Some(g16) { 0 } else { 255 };
+                    bgra.extend_from_slice(&[g, g, g, a]);
+                }
+            }
+            (0, d @ (1 | 2 | 4)) => {
+                let key = if trns.len() >= 2 {
+                    Some(trns[1])
+                } else {
+                    None
+                };
+                for x in 0..width {
+                    let v = read_packed(&cur, x, d);
+                    let g = scale_gray(v, d);
+                    let a = if key == Some(v) { 0 } else { 255 };
+                    bgra.extend_from_slice(&[g, g, g, a]);
+                }
+            }
+            (3, d @ (1 | 2 | 4 | 8)) => {
+                for x in 0..width {
+                    let idx = if d == 8 {
+                        cur[x] as usize
+                    } else {
+                        read_packed(&cur, x, d) as usize
+                    };
+                    let rgb = plte.get(idx).copied().ok_or_else(|| {
+                        Error::InvalidFormat(format!(
+                            "indexed PNG palette index {idx} out of bounds ({})",
+                            plte.len()
+                        ))
+                    })?;
+                    let a = trns.get(idx).copied().unwrap_or(255);
+                    bgra.extend_from_slice(&[rgb[2], rgb[1], rgb[0], a]);
+                }
+            }
+            _ => unreachable!(),
         }
         prev.copy_from_slice(&cur);
     }
-    Ok(bgra)
+    Ok((bgra, width as u32, height as u32))
 }
 
 fn build_chunk_payload(chunks: &[Vec<u8>]) -> Result<Vec<u8>> {
@@ -1127,10 +1342,27 @@ pub fn repack_logo(
             }
             let file_bytes = fs::read(&file_path)?;
             let raw = if file_bytes.starts_with(&PNG_SIG) {
-                decode_png_to_bgra(&file_bytes)?
+                let (bgra, got_w, got_h) = decode_png_to_bgra(&file_bytes)?;
+                if let (Some(exp_w), Some(exp_h)) = (chunk.width, chunk.height)
+                    && (got_w != exp_w || got_h != exp_h)
+                {
+                    return Err(Error::InvalidFormat(format!(
+                        "{} dimension mismatch: got {got_w}x{got_h}, expected {exp_w}x{exp_h}",
+                        chunk.file
+                    )));
+                }
+                bgra
             } else {
                 file_bytes
             };
+            if raw.len() != chunk.uncompressed_size as usize {
+                return Err(Error::InvalidFormat(format!(
+                    "{} raw size mismatch: got {} bytes, expected {} bytes",
+                    chunk.file,
+                    raw.len(),
+                    chunk.uncompressed_size
+                )));
+            }
             let blob = compress_zlib(&raw, Compression::best())?;
             Ok((blob, false))
         })
