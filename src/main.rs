@@ -22,6 +22,9 @@ use opreker::diag::{
 use opreker::erofs::{dump_erofs_path, is_empty_or_zero_image, is_erofs_image, unpack_erofs};
 use opreker::erofs_writer::{repack_erofs_lz4_pure, repack_erofs_pure};
 use opreker::extract::{extract_partitions, is_partition_all_holes};
+use opreker::logo::{
+    is_logo_config_dir, is_logo_image, read_logo_original_ext, repack_logo, unpack_logo,
+};
 use opreker::lp::{LpMetadata, LpPartition};
 use opreker::merge::{MergeOptions, PropStrategy, merge_partitions};
 use opreker::patch_apk::patch_apk_remove_resources;
@@ -184,6 +187,9 @@ fn cmd_unpack(cfg: UnpackArgs) -> Result<()> {
         );
         return Ok(());
     }
+    if is_logo_image(&cfg.target) {
+        return cmd_unpack_logo(&cfg);
+    }
     if is_erofs_image(&cfg.target) {
         return cmd_unpack_erofs(&cfg);
     }
@@ -253,6 +259,42 @@ fn cmd_unpack_dir(cfg: &UnpackArgs) -> Result<()> {
         "Unpacked {} EROFS images in {:.3}s",
         reports.len(),
         total_start.elapsed().as_secs_f64()
+    );
+    Ok(())
+}
+
+fn cmd_unpack_logo(cfg: &UnpackArgs) -> Result<()> {
+    let stem = cfg
+        .target
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("logo");
+    let workspace = cfg
+        .target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let out_dir = cfg
+        .out_dir
+        .clone()
+        .unwrap_or_else(|| workspace.join("extracted").join(stem));
+    let (_, meta_path, _, _) = resolve_extracted_paths(&out_dir);
+    let config_dir = meta_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    let report = unpack_logo(&cfg.target, &out_dir, config_dir)?;
+    println!(
+        "Unpacked logo [{}] {} ({} chunks, {} PNG, {} parts) in {:.3}s -> {} (config: {})",
+        report.variant,
+        cfg.target.display(),
+        report.chunk_count,
+        report.png_count,
+        report.part_count,
+        report.elapsed.as_secs_f64(),
+        out_dir.display(),
+        config_dir.display()
     );
     Ok(())
 }
@@ -398,7 +440,11 @@ fn cmd_unpack_super(cfg: UnpackArgs) -> Result<()> {
 
 fn cmd_repack(cfg: RepackArgs) -> Result<()> {
     let (_, direct_meta, _, _) = resolve_extracted_paths(&cfg.src_dir);
-    if !direct_meta.is_file() && cfg.src_dir.is_dir() {
+    let direct_config = direct_meta
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if !direct_meta.is_file() && !is_logo_config_dir(direct_config) && cfg.src_dir.is_dir() {
         return cmd_repack_dir(&cfg);
     }
     repack_single_dir(&cfg.src_dir, cfg.out_path.clone(), &cfg)
@@ -425,8 +471,9 @@ fn cmd_repack_dir(cfg: &RepackArgs) -> Result<()> {
         let Some(name) = path.file_name().and_then(|s| s.to_str()).map(str::to_string) else {
             continue;
         };
-        let meta_path = workspace.join("config").join(&name).join("meta.json");
-        if meta_path.is_file() {
+        let cfg_dir = workspace.join("config").join(&name);
+        let meta_path = cfg_dir.join("meta.json");
+        if meta_path.is_file() || is_logo_config_dir(&cfg_dir) {
             targets.push((name, path, meta_path));
         }
     }
@@ -450,8 +497,17 @@ fn cmd_repack_dir(cfg: &RepackArgs) -> Result<()> {
         base_dir.display(),
         out_base.display()
     );
-    for (name, rootfs_dir, _meta_path) in &targets {
-        let out_path = out_base.join(format!("{name}.img"));
+    for (name, rootfs_dir, meta_path) in &targets {
+        let cfg_dir = meta_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let ext = if is_logo_config_dir(cfg_dir) {
+            read_logo_original_ext(cfg_dir).unwrap_or_else(|| "bin".into())
+        } else {
+            "img".into()
+        };
+        let out_path = out_base.join(format!("{name}.{ext}"));
         repack_single_dir(rootfs_dir, Some(out_path), cfg)?;
     }
     println!(
@@ -464,6 +520,31 @@ fn cmd_repack_dir(cfg: &RepackArgs) -> Result<()> {
 
 fn repack_single_dir(src_dir: &Path, out_override: Option<PathBuf>, cfg: &RepackArgs) -> Result<()> {
     let (rootfs_dir, meta_path, workspace, name) = resolve_extracted_paths(src_dir);
+    let config_dir = meta_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if is_logo_config_dir(config_dir) {
+        let ext = read_logo_original_ext(config_dir).unwrap_or_else(|| "bin".into());
+        let out_path = out_override.unwrap_or_else(|| workspace.join(format!("{name}.{ext}")));
+        let report = repack_logo(&rootfs_dir, config_dir, &out_path)?;
+        println!(
+            "Repacked logo [{}] {} ({:.2} MiB) in {:.3}s  [reused={}, recompressed={}]",
+            report.variant,
+            report.out_path.display(),
+            mib(report.size_bytes),
+            report.elapsed.as_secs_f64(),
+            report.reused_chunks,
+            report.recompressed_chunks
+        );
+        if report.certs_may_be_invalid {
+            eprintln!(
+                "warning: {} chunk(s) edited; existing cert1/cert2 signatures will no longer match",
+                report.recompressed_chunks
+            );
+        }
+        return Ok(());
+    }
     let out_path = out_override.unwrap_or_else(|| workspace.join(format!("{name}.img")));
 
     let opts = RepackOptions {

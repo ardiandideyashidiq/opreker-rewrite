@@ -16,6 +16,7 @@ pub mod extract;
 pub mod fastboot;
 pub mod fs_utils;
 pub mod json;
+pub mod logo;
 pub mod lp;
 pub mod lp_writer;
 pub mod lz4hc;
