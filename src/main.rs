@@ -3083,7 +3083,7 @@ fn cmd_pack_super_cli(args: &[String]) -> Result<()> {
                 let p = entry?.path();
                 if p.extension().and_then(|e| e.to_str()) == Some("img")
                     && p.file_stem().and_then(|s| s.to_str()) != Some("super")
-                    && is_erofs_image(&p)
+                    && (is_erofs_image(&p) || is_ext4_image(&p))
                 {
                     found.push(p);
                 }
