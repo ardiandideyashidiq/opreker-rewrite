@@ -769,6 +769,12 @@ fn cmd_debloat(cfg: DebloatArgs) -> Result<()> {
     if cfg.image_path.is_dir() {
         return cmd_debloat_extracted(&cfg);
     }
+    if is_ext4_image(&cfg.image_path) {
+        return Err(Error::InvalidFormat(format!(
+            "{} is an ext4 image; debloat supports EROFS images or extracted/ directories",
+            cfg.image_path.display()
+        )));
+    }
     if is_empty_or_zero_image(&cfg.image_path) {
         tracing::warn!(
             image = %cfg.image_path.display(),
@@ -901,8 +907,10 @@ fn cmd_debloat(cfg: DebloatArgs) -> Result<()> {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        let tmp_dir = parent.join(format!(".opreker_compact_{}", std::process::id()));
-        let tmp_img = parent.join(format!(".opreker_compact_{}.img", std::process::id()));
+        static COMPACT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = COMPACT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp_dir = parent.join(format!(".opreker_compact_{}_{seq}", std::process::id()));
+        let tmp_img = parent.join(format!(".opreker_compact_{}_{seq}.img", std::process::id()));
         let _ = fs::remove_dir_all(&tmp_dir);
         let _ = fs::remove_file(&tmp_img);
 
@@ -1120,6 +1128,12 @@ fn parse_dump_args(args: &[String]) -> Result<DumpArgs> {
 }
 
 fn cmd_restore(cfg: RestoreArgs) -> Result<()> {
+    if is_ext4_image(&cfg.image_path) {
+        return Err(Error::InvalidFormat(format!(
+            "{} is an ext4 image; restore supports EROFS images only",
+            cfg.image_path.display()
+        )));
+    }
     let config_path = cfg
         .config_path
         .unwrap_or_else(|| DebloatConfig::default_path_for(&cfg.image_path));
@@ -1319,6 +1333,12 @@ fn cmd_prop(cfg: PropArgs) -> Result<()> {
         && !is_erofs_image(&cfg.image_path)
     {
         return cmd_prop_plain_file(&cfg);
+    }
+    if is_ext4_image(&cfg.image_path) {
+        return Err(Error::InvalidFormat(format!(
+            "{} is an ext4 image; prop supports EROFS images or plain .prop files",
+            cfg.image_path.display()
+        )));
     }
     if is_empty_or_zero_image(&cfg.image_path) {
         tracing::warn!(
@@ -1553,6 +1573,12 @@ fn parse_prop_args(args: &[String]) -> Result<PropArgs> {
 }
 
 fn cmd_merge(cfg: MergeArgs) -> Result<()> {
+    if cfg.target.is_file() && is_ext4_image(&cfg.target) {
+        return Err(Error::InvalidFormat(format!(
+            "{} is an ext4 image; unpack it first before merging",
+            cfg.target.display()
+        )));
+    }
     let target_is_img = cfg.target.is_file() && is_erofs_image(&cfg.target);
     let (rootfs_dir, meta_path, workspace, name) = if target_is_img {
         let stem = cfg
@@ -1773,7 +1799,7 @@ fn parse_merge_args(args: &[String]) -> Result<MergeArgs> {
 fn cmd_adb(args: &[String]) -> Result<()> {
     let Some(sub) = args.first().map(String::as_str) else {
         return Err(Error::InvalidFormat(
-            "missing adb subcommand (status|mount|unmount|restart|resetprop|avc|logcat|tombstone|ui|launcher|sepolicy)".into(),
+            "missing adb subcommand (status|mount|unmount|restart|resetprop|avc|logcat|tombstone|ui|launcher|sepolicy|audit)".into(),
         ));
     };
     match sub {
@@ -2045,13 +2071,17 @@ fn cmd_adb(args: &[String]) -> Result<()> {
             Ok(())
         }
         other => Err(Error::InvalidFormat(format!(
-            "unknown adb subcommand '{other}' (expected status|mount|unmount|restart|resetprop|avc|logcat|tombstone|ui|launcher|sepolicy)"
+            "unknown adb subcommand '{other}' (expected status|mount|unmount|restart|resetprop|avc|logcat|tombstone|ui|launcher|sepolicy|audit)"
         ))),
     }
 }
 
 fn cmd_prop_plain_file(cfg: &PropArgs) -> Result<()> {
     let label = cfg.image_path.display().to_string();
+    if cfg.list_only {
+        println!("{label}");
+        return Ok(());
+    }
     let content = fs::read_to_string(&cfg.image_path)?;
     if cfg.dump {
         print!("{content}");
@@ -2066,8 +2096,9 @@ fn cmd_prop_plain_file(cfg: &PropArgs) -> Result<()> {
             }
         }
         for k in &cfg.get {
-            if let Some(v) = get_prop_value(&content, k) {
-                println!("{v}");
+            match get_prop_value(&content, k) {
+                Some(v) => println!("{v}"),
+                None => return Err(Error::PartitionNotFound(k.clone())),
             }
         }
         if !has_edits && !cfg.interactive {
@@ -2604,6 +2635,12 @@ fn cmd_fsck(args: &[String]) -> Result<()> {
     }
     for a in args {
         let p = Path::new(a);
+        if is_ext4_image(p) {
+            return Err(Error::InvalidFormat(format!(
+                "{} is an ext4 image; fsck supports EROFS images only",
+                p.display()
+            )));
+        }
         let rep = opreker::erofs_fsck::fsck_erofs(p)?;
         println!(
             "OK {} (blocks={}, bsz={}, inodes={}, files={}, dirs={}, sb_csum={}) in {:.3}s",
@@ -3029,7 +3066,8 @@ fn cmd_pack_super_cli(args: &[String]) -> Result<()> {
                 let v = args
                     .get(i)
                     .ok_or_else(|| Error::InvalidFormat("missing --metadata-size value".into()))?;
-                metadata_max_size = opreker::lp_writer::parse_size_arg(v)? as u32;
+                metadata_max_size = u32::try_from(opreker::lp_writer::parse_size_arg(v)?)
+                    .map_err(|_| Error::InvalidFormat("--metadata-size exceeds u32 max".into()))?;
             }
             "--metadata-slots" => {
                 i += 1;
@@ -3257,7 +3295,21 @@ fn print_usage() {
            opreker test-brightness [--steps 5,10,25,...] [--settle-ms 450]\n\
            opreker test-fp\n\
            opreker archive-fix <workspace> <name> --stock <file>... --edited <file>...\n\
-           opreker strings <file> <pattern> [--max 100]\n\\
+           opreker strings <file> <pattern> [--max 100]\n\
+           opreker fsck <partition.img>...\n\
+           opreker pack-super <dir|img...> --device-size <bytes|0xhex> [options] -o <super.img>\n\
+           opreker fastboot <devices|getvar|flash|reboot> [args]\n\
+           opreker abx2xml <in.xml> [-o <out.xml>]\n\
+           opreker xml2abx <in.xml> -o <out.xml>\n\
+           opreker zipalign [-p] [-P 4|16] [-a 4] <in.apk> <out.apk>\n\
+           opreker cert-info <file.apk> [--der-hex]\n\
+           opreker dex-inject <in.apk> --replace <entry=file>... -o <out.apk>\n\
+           opreker dex <verify|list-classes|find-refs|class-info> <file.apk|.jar|.dex> [arg]\n\
+           opreker unzip <archive> [-l | <entry>... -o <dir>]\n\
+           opreker file <path>...\n\
+           opreker hash <path>...\n\
+           opreker grep [-i] <pattern> <path>...\n\
+           opreker find <dir> [--name <substr>] [--max-depth <n>]\n\
          \n\
          Unpack options:\n\
            -o, --out <dir>          Output directory\n\

@@ -97,6 +97,11 @@ pub fn device_status() -> Result<DeviceStatus> {
     })
 }
 
+/// Single-quote a string safely for POSIX shell commands.
+pub fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
 /// Push a local file to `/data/local/tmp/` and bind-mount it over `remote_target`.
 pub fn bind_mount_file(local_path: &Path, remote_target: &str) -> Result<()> {
     if !local_path.is_file() {
@@ -110,16 +115,18 @@ pub fn bind_mount_file(local_path: &Path, remote_target: &str) -> Result<()> {
         .and_then(|s| s.to_str())
         .unwrap_or("patched.bin");
     let stage = format!("/data/local/tmp/opreker_{fname}");
+    let q_stage = shell_quote(&stage);
+    let q_target = shell_quote(remote_target);
 
     let pb = spinner(&format!("pushing and bind-mounting {remote_target}"));
     adb_push(local_path, &stage)?;
 
     let script = format!(
-        "chown root:root '{stage}' && \
-         chmod 0644 '{stage}' && \
-         chcon u:object_r:system_file:s0 '{stage}' && \
-         (umount '{remote_target}' 2>/dev/null || true) && \
-         mount -o bind '{stage}' '{remote_target}'"
+        "chown root:root {q_stage} && \
+         chmod 0644 {q_stage} && \
+         chcon u:object_r:system_file:s0 {q_stage} && \
+         (umount -l {q_target} 2>/dev/null || true) && \
+         mount -o bind {q_stage} {q_target}"
     );
     adb_shell(&script)?;
 
@@ -134,7 +141,7 @@ pub fn bind_mount_file(local_path: &Path, remote_target: &str) -> Result<()> {
 /// Unmount a previously bind-mounted path.
 pub fn unmount_file(remote_target: &str) -> Result<()> {
     let pb = spinner(&format!("unmounting {remote_target}"));
-    adb_shell(&format!("umount '{remote_target}'"))?;
+    adb_shell(&format!("umount {}", shell_quote(remote_target)))?;
     pb.finish_and_clear();
     info!(target = %remote_target, "unmounted path");
     Ok(())
@@ -156,13 +163,14 @@ pub fn reset_props(pairs: &[String]) -> Result<()> {
         ));
     }
 
+    let q_bin = shell_quote(&bin);
     for kv in pairs {
         let Some((k, v)) = kv.split_once('=') else {
             return Err(Error::InvalidFormat(format!(
                 "expected key=value, got '{kv}'"
             )));
         };
-        adb_shell(&format!("'{bin}' '{k}' '{v}'"))?;
+        adb_shell(&format!("{q_bin} {} {}", shell_quote(k), shell_quote(v)))?;
         info!(key = %k, value = %v, "resetprop applied");
     }
     Ok(())
@@ -315,7 +323,7 @@ pub fn fetch_logcat(
     let pb = spinner("reading logcat");
     let cmd = match pkg {
         Some(p) => {
-            let pid = adb_shell(&format!("pidof '{p}' 2>/dev/null || true"))?;
+            let pid = adb_shell(&format!("pidof {} 2>/dev/null || true", shell_quote(p)))?;
             let first_pid = pid.split_whitespace().next().unwrap_or("");
             if first_pid.is_empty() {
                 pb.finish_and_clear();
@@ -442,7 +450,7 @@ pub fn inspect_tombstones(list_only: bool, grep: Option<&str>) -> Result<Vec<Str
         pb.finish_and_clear();
         return Ok(vec!["No tombstones found.".into()]);
     }
-    let content = adb_shell(&format!("cat '{latest}' 2>/dev/null | head -n 120"))?;
+    let content = adb_shell(&format!("cat {} 2>/dev/null | head -n 120", shell_quote(&latest)))?;
     pb.finish_and_clear();
 
     let needle = grep.map(str::to_ascii_lowercase);
@@ -920,6 +928,13 @@ mod tests {
         assert!(out[0].contains("W TrWorkSpace: setAlpha: 0.0"));
         assert!(out[1].contains("boom"));
         assert!(out[1].contains("[+2 frames]"));
+    }
+
+    #[test]
+    fn shell_quote_escapes_single_quotes() {
+        assert_eq!(shell_quote("simple"), "'simple'");
+        assert_eq!(shell_quote("a'b"), "'a'\\''b'");
+        assert_eq!(shell_quote("/data/local/tmp/it's here"), "'/data/local/tmp/it'\\''s here'");
     }
 
     #[test]

@@ -191,20 +191,38 @@ fn parse_arsc_string_entries(data: &[u8], filter: Option<&str>) -> Vec<(String, 
                 }
                 if ptype == RES_TABLE_TYPE_TYPE && psize >= phdr && phdr >= 36 {
                     let tc = &chunk[poff..poff + psize];
+                    let type_flags = tc[9];
+                    let is_sparse = type_flags & 0x01 != 0;
+                    let is_offset16 = type_flags & 0x02 != 0;
                     let is_default_cfg = tc[28..32] == [0, 0, 0, 0];
-                    if is_default_cfg {
+                    if is_default_cfg && !is_sparse {
                         let entry_count = le_u32(tc, 12) as usize;
                         let entries_start = le_u32(tc, 16) as usize;
                         for eid in 0..entry_count {
-                            let idx_off = phdr + eid * 4;
-                            if idx_off + 4 > tc.len() {
-                                break;
-                            }
-                            let rel = le_u32(tc, idx_off);
-                            if rel == u32::MAX {
+                            let rel = if is_offset16 {
+                                let idx_off = phdr + eid * 2;
+                                if idx_off + 2 > tc.len() {
+                                    break;
+                                }
+                                let r16 = le_u16(tc, idx_off);
+                                if r16 == u16::MAX {
+                                    continue;
+                                }
+                                usize::from(r16) * 4
+                            } else {
+                                let idx_off = phdr + eid * 4;
+                                if idx_off + 4 > tc.len() {
+                                    break;
+                                }
+                                let r32 = le_u32(tc, idx_off);
+                                if r32 == u32::MAX {
+                                    continue;
+                                }
+                                r32 as usize
+                            };
+                            let Some(eoff) = entries_start.checked_add(rel) else {
                                 continue;
-                            }
-                            let eoff = entries_start + rel as usize;
+                            };
                             if eoff + 8 > tc.len() {
                                 continue;
                             }
@@ -259,7 +277,8 @@ pub fn find_arsc_resource_names(apk_path: &Path, needles: &[&str]) -> BTreeSet<S
 
 fn read_zip_entry(archive: &mut ZipArchive<File>, name: &str) -> Option<Vec<u8>> {
     let mut entry = archive.by_name(name).ok()?;
-    let mut buf = Vec::with_capacity(entry.size() as usize);
+    let cap = usize::try_from(entry.size()).unwrap_or(0).min(64 * 1024 * 1024);
+    let mut buf = Vec::with_capacity(cap);
     entry.read_to_end(&mut buf).ok()?;
     Some(buf)
 }
@@ -428,25 +447,50 @@ pub fn strip_arsc_resources(data: &[u8], targets: &std::collections::HashSet<&st
                         break;
                     }
                     if ptype == RES_TABLE_TYPE_TYPE && psize >= phdr && phdr >= 20 {
-                        let entry_count = le_u32(&out, poff + 12) as usize;
-                        let entries_start = le_u32(&out, poff + 16) as usize;
-                        for entry_idx in 0..entry_count {
-                            let idx_off = poff + phdr + entry_idx * 4;
-                            if idx_off + 4 > poff + psize {
-                                break;
-                            }
-                            let rel = le_u32(&out, idx_off);
-                            if rel == u32::MAX {
-                                continue;
-                            }
-                            let key_off = poff + entries_start + (rel as usize) + 4;
-                            if key_off + 4 > poff + psize {
-                                continue;
-                            }
-                            let key_idx = le_u32(&out, key_off);
-                            if target_keys.contains(&key_idx) {
-                                out[idx_off..idx_off + 4].copy_from_slice(&u32::MAX.to_le_bytes());
-                                removed += 1;
+                        let type_flags = out[poff + 9];
+                        let is_sparse = type_flags & 0x01 != 0;
+                        let is_offset16 = type_flags & 0x02 != 0;
+                        if !is_sparse {
+                            let entry_count = le_u32(&out, poff + 12) as usize;
+                            let entries_start = le_u32(&out, poff + 16) as usize;
+                            for entry_idx in 0..entry_count {
+                                if is_offset16 {
+                                    let idx_off = poff + phdr + entry_idx * 2;
+                                    if idx_off + 2 > poff + psize {
+                                        break;
+                                    }
+                                    let r16 = le_u16(&out, idx_off);
+                                    if r16 == u16::MAX {
+                                        continue;
+                                    }
+                                    let key_off = poff + entries_start + usize::from(r16) * 4 + 4;
+                                    if key_off + 4 > poff + psize {
+                                        continue;
+                                    }
+                                    let key_idx = le_u32(&out, key_off);
+                                    if target_keys.contains(&key_idx) {
+                                        out[idx_off..idx_off + 2].copy_from_slice(&u16::MAX.to_le_bytes());
+                                        removed += 1;
+                                    }
+                                } else {
+                                    let idx_off = poff + phdr + entry_idx * 4;
+                                    if idx_off + 4 > poff + psize {
+                                        break;
+                                    }
+                                    let rel = le_u32(&out, idx_off);
+                                    if rel == u32::MAX {
+                                        continue;
+                                    }
+                                    let key_off = poff + entries_start + (rel as usize) + 4;
+                                    if key_off + 4 > poff + psize {
+                                        continue;
+                                    }
+                                    let key_idx = le_u32(&out, key_off);
+                                    if target_keys.contains(&key_idx) {
+                                        out[idx_off..idx_off + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+                                        removed += 1;
+                                    }
+                                }
                             }
                         }
                     }
@@ -503,24 +547,48 @@ pub fn resolve_arsc_string(data: &[u8], res_id: u32) -> Option<String> {
                     if ptype == RES_TABLE_TYPE_TYPE && psize >= phdr && phdr >= 20 {
                         let tc = &chunk[poff..poff + psize];
                         let type_id = tc[8];
+                        let type_flags = tc[9];
+                        let is_sparse = type_flags & 0x01 != 0;
+                        let is_offset16 = type_flags & 0x02 != 0;
                         let entry_count = le_u32(tc, 12) as usize;
                         let entries_start = le_u32(tc, 16) as usize;
-                        if type_id == want_type && want_entry < entry_count {
+                        if type_id == want_type && want_entry < entry_count && !is_sparse {
                             let is_default_cfg = phdr >= 36
                                 && tc[28..32] == [0, 0, 0, 0]; // mcc/mnc/lang/country == 0
-                            let idx_off = phdr + want_entry * 4;
-                            if idx_off + 4 <= tc.len() {
-                                let rel = le_u32(tc, idx_off);
-                                if rel != u32::MAX {
-                                    let eoff = entries_start + rel as usize;
-                                    if let Some(s) = read_entry_string(tc, eoff, pool_chunk) {
-                                        if is_default_cfg {
-                                            return Some(s);
-                                        }
-                                        if fallback.is_none() {
-                                            fallback = Some(s);
-                                        }
+                            let rel_opt = if is_offset16 {
+                                let idx_off = phdr + want_entry * 2;
+                                if idx_off + 2 <= tc.len() {
+                                    let r16 = le_u16(tc, idx_off);
+                                    if r16 != u16::MAX {
+                                        Some(usize::from(r16) * 4)
+                                    } else {
+                                        None
                                     }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                let idx_off = phdr + want_entry * 4;
+                                if idx_off + 4 <= tc.len() {
+                                    let r32 = le_u32(tc, idx_off);
+                                    if r32 != u32::MAX {
+                                        Some(r32 as usize)
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some(rel) = rel_opt
+                                && let Some(eoff) = entries_start.checked_add(rel)
+                                && let Some(s) = read_entry_string(tc, eoff, pool_chunk)
+                            {
+                                if is_default_cfg {
+                                    return Some(s);
+                                }
+                                if fallback.is_none() {
+                                    fallback = Some(s);
                                 }
                             }
                         }

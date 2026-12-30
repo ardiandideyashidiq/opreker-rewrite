@@ -60,18 +60,34 @@ pub fn extract_apk_certs(apk_path: &Path) -> Result<Vec<ApkCertInfo>> {
     let block_size = u64::from_le_bytes([
         footer[0], footer[1], footer[2], footer[3], footer[4], footer[5], footer[6], footer[7],
     ]);
-    let block_start = cd_offset
-        .checked_sub(block_size + 8)
+    let block_total = block_size
+        .checked_add(8)
         .ok_or_else(|| Error::InvalidFormat("corrupt APK Signing Block size".into()))?;
+    let block_start = cd_offset
+        .checked_sub(block_total)
+        .ok_or_else(|| Error::InvalidFormat("corrupt APK Signing Block size".into()))?;
+    let pairs_start = block_start
+        .checked_add(8)
+        .ok_or_else(|| Error::InvalidFormat("APK Signing Block offset overflow".into()))?;
+    let pairs_end = cd_offset
+        .checked_sub(24)
+        .ok_or_else(|| Error::InvalidFormat("APK Signing Block footer out of bounds".into()))?;
+    if pairs_start > pairs_end || pairs_end > len {
+        return Err(Error::InvalidFormat("APK Signing Block bounds invalid".into()));
+    }
+    let pairs_len_u64 = pairs_end - pairs_start;
+    if pairs_len_u64 > 64 * 1024 * 1024 {
+        return Err(Error::InvalidFormat("APK Signing Block exceeds 64 MiB limit".into()));
+    }
+    let pairs_len = pairs_len_u64 as usize;
 
-    f.seek(SeekFrom::Start(block_start + 8))?;
-    let pairs_len = (cd_offset - 24).saturating_sub(block_start + 8) as usize;
+    f.seek(SeekFrom::Start(pairs_start))?;
     let mut pairs = vec![0u8; pairs_len];
     f.read_exact(&mut pairs)?;
 
     let mut certs = Vec::new();
     let mut pos = 0usize;
-    while pos + 12 <= pairs.len() {
+    while pos.checked_add(12).is_some_and(|e| e <= pairs.len()) {
         let pair_len = u64::from_le_bytes([
             pairs[pos],
             pairs[pos + 1],
@@ -81,7 +97,7 @@ pub fn extract_apk_certs(apk_path: &Path) -> Result<Vec<ApkCertInfo>> {
             pairs[pos + 5],
             pairs[pos + 6],
             pairs[pos + 7],
-        ]) as usize;
+        ]);
         let id = u32::from_le_bytes([
             pairs[pos + 8],
             pairs[pos + 9],
@@ -89,7 +105,12 @@ pub fn extract_apk_certs(apk_path: &Path) -> Result<Vec<ApkCertInfo>> {
             pairs[pos + 11],
         ]);
         let val_start = pos + 12;
-        let val_end = pos + 8 + pair_len;
+        let Ok(pair_len_usize) = usize::try_from(pair_len) else {
+            break;
+        };
+        let Some(val_end) = pos.checked_add(8).and_then(|v| v.checked_add(pair_len_usize)) else {
+            break;
+        };
         if val_end > pairs.len() || val_start > val_end {
             break;
         }
@@ -119,13 +140,15 @@ fn parse_first_signer_cert(val: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let sd_len = u32::from_le_bytes([val[8], val[9], val[10], val[11]]) as usize;
-    let sd = val.get(12..12 + sd_len)?;
+    let sd_end = 12usize.checked_add(sd_len)?;
+    let sd = val.get(12..sd_end)?;
     if sd.len() < 8 {
         return None;
     }
     let digests_len = u32::from_le_bytes([sd[0], sd[1], sd[2], sd[3]]) as usize;
-    let certs_off = 4 + digests_len;
-    if sd.len() < certs_off + 8 {
+    let certs_off = 4usize.checked_add(digests_len)?;
+    let cert_header_end = certs_off.checked_add(8)?;
+    if sd.len() < cert_header_end {
         return None;
     }
     let cert_len = u32::from_le_bytes([
@@ -134,7 +157,8 @@ fn parse_first_signer_cert(val: &[u8]) -> Option<Vec<u8>> {
         sd[certs_off + 6],
         sd[certs_off + 7],
     ]) as usize;
-    let cert = sd.get(certs_off + 8..certs_off + 8 + cert_len)?;
+    let cert_end = cert_header_end.checked_add(cert_len)?;
+    let cert = sd.get(cert_header_end..cert_end)?;
     Some(cert.to_vec())
 }
 
@@ -146,10 +170,32 @@ pub fn inject_zip_entries(
     replacements: &[(String, Vec<u8>)],
     strip_meta_inf_sigs: bool,
 ) -> Result<()> {
+    let same_path = in_apk == out_apk
+        || matches!(
+            (std::fs::canonicalize(in_apk), std::fs::canonicalize(out_apk)),
+            (Ok(a), Ok(b)) if a == b
+        );
+    let tmp_out = if same_path {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let parent = out_apk
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let name = out_apk
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("patched.apk");
+        Some(parent.join(format!(".{name}.opreker_tmp_{}_{n}", std::process::id())))
+    } else {
+        None
+    };
+    let write_path = tmp_out.as_deref().unwrap_or(out_apk);
+
     let src_file = File::open(in_apk)?;
     let mut zin = zip::ZipArchive::new(src_file)
         .map_err(|e| Error::InvalidFormat(format!("invalid apk {}: {e}", in_apk.display())))?;
-    let dst_file = File::create(out_apk)?;
+    let dst_file = File::create(write_path)?;
     let mut zout = zip::ZipWriter::new(dst_file);
 
     let mut replaced_names = std::collections::HashSet::new();
@@ -189,6 +235,10 @@ pub fn inject_zip_entries(
     }
 
     zout.finish().map_err(|e| Error::InvalidFormat(e.to_string()))?;
+    drop(zin);
+    if let Some(tmp) = tmp_out {
+        std::fs::rename(&tmp, out_apk)?;
+    }
     Ok(())
 }
 

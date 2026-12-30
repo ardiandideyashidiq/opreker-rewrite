@@ -137,11 +137,14 @@ pub fn grep_paths(pattern: &str, paths: &[PathBuf], ignore_case: bool) -> Result
 }
 
 fn grep_one(path: &Path, needle: &str, ignore_case: bool, hits: &mut usize) -> Result<()> {
-    if path.is_dir() {
+    if path.is_dir() && !path.is_symlink() {
         for entry in fs::read_dir(path)? {
             let entry = entry?;
             grep_one(&entry.path(), needle, ignore_case, hits)?;
         }
+        return Ok(());
+    }
+    if path.is_symlink() {
         return Ok(());
     }
     let Ok(text) = fs::read_to_string(path) else {

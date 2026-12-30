@@ -56,12 +56,13 @@ pub fn patch_apk_remove_resources(
         None
     };
 
-    let work = env::temp_dir().join(format!("opreker_patch_apk_{}", std::process::id()));
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let work = env::temp_dir().join(format!("opreker_patch_apk_{}_{seq}", std::process::id()));
     let unsigned = work.join("unsigned.apk");
     let aligned = work.join("aligned.apk");
     let signed = work.join("signed.apk");
-    let _ = fs::remove_dir_all(&work);
-    fs::create_dir_all(&work)?;
+    fs::create_dir(&work)?;
 
     let pb = spinner("patching resources.arsc (pure-rust)");
     let result = (|| -> Result<usize> {
@@ -73,7 +74,8 @@ pub fn patch_apk_remove_resources(
             let mut entry = z
                 .by_name("resources.arsc")
                 .map_err(|_| Error::InvalidFormat("resources.arsc not found in APK".into()))?;
-            let mut buf = Vec::with_capacity(entry.size() as usize);
+            let cap = usize::try_from(entry.size()).unwrap_or(0).min(64 * 1024 * 1024);
+            let mut buf = Vec::with_capacity(cap);
             std::io::Read::read_to_end(&mut entry, &mut buf)?;
             buf
         };

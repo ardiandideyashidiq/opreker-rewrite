@@ -107,18 +107,30 @@ pub fn read_prop_content(image_path: &Path, prop: &PropFile) -> Result<String> {
 
 /// Open `content` in `$VISUAL` / `$EDITOR` / `nano` / `vi` and return `Some(new_content)` if changed.
 pub fn edit_interactive(prop_path: &str, content: &str) -> Result<Option<String>> {
+    use std::io::Write as _;
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let file_name = prop_path.rsplit('/').next().unwrap_or("build.prop");
-    let tmp_path = env::temp_dir().join(format!("opreker_prop_{}_{file_name}", std::process::id()));
-    fs::write(&tmp_path, content)?;
+    let tmp_path = env::temp_dir().join(format!(
+        "opreker_prop_{}_{seq}_{file_name}",
+        std::process::id()
+    ));
+    let mut tmp = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)?;
+    tmp.write_all(content.as_bytes())?;
+    drop(tmp);
 
     let editor = pick_editor();
-    let status = Command::new(&editor)
-        .arg(&tmp_path)
-        .status()
-        .map_err(|err| {
-            let _ = fs::remove_file(&tmp_path);
-            Error::InvalidFormat(format!("failed to launch editor '{editor}': {err}"))
-        })?;
+    let mut parts = editor.split_whitespace();
+    let bin = parts.next().unwrap_or("nano");
+    let mut cmd = Command::new(bin);
+    cmd.args(parts).arg(&tmp_path);
+    let status = cmd.status().map_err(|err| {
+        let _ = fs::remove_file(&tmp_path);
+        Error::InvalidFormat(format!("failed to launch editor '{editor}': {err}"))
+    })?;
 
     if !status.success() {
         let _ = fs::remove_file(&tmp_path);
@@ -149,7 +161,7 @@ pub fn apply_prop_edits(
     let trailing_newline = content.ends_with('\n') || content.is_empty();
     let mut changes = 0usize;
 
-    // 1. Remove matching keys or substrings.
+    // 1. Remove exact matching keys.
     if !removes.is_empty() {
         let before = lines.len();
         lines.retain(|line| {
@@ -158,9 +170,7 @@ pub fn apply_prop_edits(
                 return true;
             }
             let key = trimmed.split('=').next().unwrap_or(trimmed).trim();
-            !removes
-                .iter()
-                .any(|pat| key == pat.as_str() || line.contains(pat.as_str()))
+            !removes.iter().any(|pat| key == pat.as_str())
         });
         changes += before - lines.len();
     }
@@ -293,9 +303,11 @@ pub fn write_prop_surgical(
     write_inode_plain_pointer(&file, inode_off, &inode, new_size, new_blkaddr)?;
 
     // 3. Update sb.blocks and recompute CRC32C checksum if enabled.
+    let new_blks_u32 = u32::try_from(new_blks)
+        .map_err(|_| Error::InvalidFormat("EROFS appended block count exceeds u32 limit".into()))?;
     let updated_blocks = sb
         .blocks
-        .checked_add(new_blks as u32)
+        .checked_add(new_blks_u32)
         .ok_or_else(|| Error::InvalidFormat("EROFS block count overflow".into()))?;
     update_superblock_blocks(&file, &sb, updated_blocks)?;
 
@@ -433,5 +445,13 @@ mod tests {
         assert_eq!(get_prop_value(input, "ro.product.model"), Some("TECNO CM6"));
         let hits = find_prop_lines(input, "MODEL");
         assert_eq!(hits, vec![(1, "ro.product.model=TECNO CM6")]);
+    }
+
+    #[test]
+    fn remove_matches_exact_key_only() {
+        let input = "ro.foo=1\nro.foo.bar=2\nro.other=ro.foo\n";
+        let (out, changes) = apply_prop_edits(input, &[], &[], &["ro.foo".into()]);
+        assert_eq!(changes, 1);
+        assert_eq!(out, "ro.foo.bar=2\nro.other=ro.foo\n");
     }
 }

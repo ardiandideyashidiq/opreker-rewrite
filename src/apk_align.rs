@@ -38,11 +38,41 @@ pub fn zipalign(in_apk: &Path, out_apk: &Path, align: u64, page_align: bool, pag
         src.read_exact(&mut comment)?;
     }
 
+    let cd_end = cd_offset
+        .checked_add(cd_size)
+        .ok_or_else(|| Error::InvalidFormat("ZIP central directory range overflow".into()))?;
+    if cd_end > len || cd_size > 256 * 1024 * 1024 {
+        return Err(Error::InvalidFormat(
+            "ZIP central directory out of bounds or exceeds limit".into(),
+        ));
+    }
+
     src.seek(SeekFrom::Start(cd_offset))?;
     let mut cd_buf = vec![0u8; cd_size as usize];
     src.read_exact(&mut cd_buf)?;
 
-    let mut dst = File::create(out_apk)?;
+    let same_path = in_apk == out_apk
+        || matches!(
+            (std::fs::canonicalize(in_apk), std::fs::canonicalize(out_apk)),
+            (Ok(a), Ok(b)) if a == b
+        );
+    let tmp_out = if same_path {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let parent = out_apk
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let name = out_apk
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("aligned.apk");
+        Some(parent.join(format!(".{name}.opreker_tmp_{}_{n}", std::process::id())))
+    } else {
+        None
+    };
+    let write_path = tmp_out.as_deref().unwrap_or(out_apk);
+    let mut dst = File::create(write_path)?;
     let mut new_cd = Vec::with_capacity(cd_buf.len());
     let mut cur_out_off = 0u64;
     let mut cd_pos = 0usize;
@@ -180,6 +210,11 @@ pub fn zipalign(in_apk: &Path, out_apk: &Path, align: u64, page_align: bool, pag
         dst.write_all(&comment)?;
     }
     dst.flush()?;
+    drop(dst);
+    drop(src);
+    if let Some(tmp) = tmp_out {
+        std::fs::rename(&tmp, out_apk)?;
+    }
     Ok(aligned_count)
 }
 

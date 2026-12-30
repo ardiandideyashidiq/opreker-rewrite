@@ -64,6 +64,27 @@ impl<'a> DexFile<'a> {
         let class_size = u32_le(data, 96)? as usize;
         let class_off = u32_le(data, 100)? as usize;
 
+        let check_table = |label: &str, off: usize, count: usize, elem_size: usize| -> Result<()> {
+            let bytes = count
+                .checked_mul(elem_size)
+                .ok_or_else(|| Error::InvalidFormat(format!("DEX {label} table size overflow")))?;
+            let end = off
+                .checked_add(bytes)
+                .ok_or_else(|| Error::InvalidFormat(format!("DEX {label} table offset overflow")))?;
+            if end > data.len() {
+                return Err(Error::InvalidFormat(format!(
+                    "DEX {label} table out of bounds ({end} > {})",
+                    data.len()
+                )));
+            }
+            Ok(())
+        };
+
+        check_table("string_ids", str_off, str_size, 4)?;
+        check_table("type_ids", type_off, type_size, 4)?;
+        check_table("method_ids", method_off, method_size, 8)?;
+        check_table("class_defs", class_off, class_size, 32)?;
+
         let mut string_offsets = Vec::with_capacity(str_size);
         for i in 0..str_size {
             string_offsets.push(u32_le(data, str_off + i * 4)?);
@@ -153,7 +174,10 @@ impl<'a> DexFile<'a> {
         pos = p;
 
         // Skip encoded_fields (2 uleb128 per field).
-        for _ in 0..(static_fields + instance_fields) {
+        let Some(total_fields) = static_fields.checked_add(instance_fields) else {
+            return out;
+        };
+        for _ in 0..total_fields {
             let Some((_, p1)) = read_uleb128(self.data, pos) else { return out };
             let Some((_, p2)) = read_uleb128(self.data, p1) else { return out };
             pos = p2;
@@ -211,8 +235,14 @@ impl<'a> DexFile<'a> {
                 let Some(insns_size) = u32_le(self.data, off + 12).ok().map(|v| v as usize) else {
                     continue;
                 };
-                let start = off + 16;
-                let end = (start + insns_size * 2).min(self.data.len());
+                let Some(start) = off.checked_add(16) else {
+                    continue;
+                };
+                let end = insns_size
+                    .checked_mul(2)
+                    .and_then(|n| start.checked_add(n))
+                    .unwrap_or(self.data.len())
+                    .min(self.data.len());
                 let mut p = start;
                 while p + 2 <= end {
                     let op = self.data[p];

@@ -153,6 +153,16 @@ pub fn archive_fix(
     stock_files: &[PathBuf],
     edited_files: &[PathBuf],
 ) -> Result<ArchiveFixReport> {
+    let mut comps = Path::new(name).components();
+    if name.is_empty()
+        || !matches!(comps.next(), Some(std::path::Component::Normal(_)))
+        || comps.next().is_some()
+        || name.contains('\\')
+    {
+        return Err(Error::InvalidFormat(format!(
+            "invalid archive fix name '{name}' (must be a single path component)"
+        )));
+    }
     let debugging = workspace.join("debugging");
     let archive_dir = debugging.join("archives").join(name);
     let stock_dir = archive_dir.join("stock");
@@ -162,6 +172,7 @@ pub fn archive_fix(
     fs::create_dir_all(&edited_dir)?;
     fs::create_dir_all(&docs_dir)?;
 
+    let mut stock_seen = BTreeSet::new();
     let mut stock_copied = 0usize;
     for src in stock_files {
         if !src.is_file() {
@@ -170,16 +181,18 @@ pub fn archive_fix(
                 src.display()
             )));
         }
-        let fname = src
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("file")
-            .strip_suffix(".bak")
-            .unwrap_or_else(|| src.file_name().and_then(|s| s.to_str()).unwrap_or("file"));
+        let raw_name = src.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+        let fname = raw_name.strip_suffix(".bak").unwrap_or(raw_name);
+        if !stock_seen.insert(fname.to_string()) {
+            return Err(Error::InvalidFormat(format!(
+                "duplicate stock archive filename collision: '{fname}'"
+            )));
+        }
         fs::copy(src, stock_dir.join(fname))?;
         stock_copied += 1;
     }
 
+    let mut edited_seen = BTreeSet::new();
     let mut edited_copied = 0usize;
     for src in edited_files {
         if !src.is_file() {
@@ -188,8 +201,13 @@ pub fn archive_fix(
                 src.display()
             )));
         }
-        let fname = src.file_name().unwrap_or_default();
-        fs::copy(src, edited_dir.join(fname))?;
+        let fname = src.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        if !edited_seen.insert(fname.clone()) {
+            return Err(Error::InvalidFormat(format!(
+                "duplicate edited archive filename collision: '{fname}'"
+            )));
+        }
+        fs::copy(src, edited_dir.join(&fname))?;
         edited_copied += 1;
     }
 
@@ -254,17 +272,21 @@ pub fn grep_ascii_strings(path: &Path, pattern: &str, max_hits: usize) -> Result
         let chunk = &buf[..n];
         let mut i = 0usize;
         if !carry.is_empty() {
+            const MAX_CARRY: usize = 64 * 1024;
             while i < chunk.len() && (0x20..=0x7E).contains(&chunk[i]) {
                 i += 1;
             }
-            carry.extend_from_slice(&chunk[..i]);
-            if i < chunk.len() {
+            let take = i.min(MAX_CARRY.saturating_sub(carry.len()));
+            carry.extend_from_slice(&chunk[..take]);
+            if i < chunk.len() || carry.len() >= MAX_CARRY {
                 if check_run(&carry) {
                     pb.finish_and_clear();
                     return Ok(hits.into_iter().collect());
                 }
                 carry.clear();
-                i += 1;
+                if i < chunk.len() {
+                    i += 1;
+                }
             } else {
                 continue;
             }

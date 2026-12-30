@@ -301,6 +301,11 @@ pub fn xml_to_abx(xml: &str) -> Result<Vec<u8>> {
                 while i < bytes.len() && bytes[i] != quote {
                     i += 1;
                 }
+                if i >= bytes.len() {
+                    return Err(Error::InvalidFormat(format!(
+                        "unterminated attribute value for '{attr_name}'"
+                    )));
+                }
                 let raw_val = std::str::from_utf8(&bytes[val_start..i])
                     .map_err(|e| Error::InvalidFormat(format!("invalid UTF-8 attr value: {e}")))?;
                 i += 1; // closing quote
@@ -491,11 +496,33 @@ fn escape_xml_text(s: &str, out: &mut String) {
 }
 
 fn unescape_xml(s: &str) -> String {
-    s.replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&")
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(pos) = rest.find('&') {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos..];
+        if let Some(tail) = after.strip_prefix("&amp;") {
+            out.push('&');
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("&lt;") {
+            out.push('<');
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("&gt;") {
+            out.push('>');
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("&quot;") {
+            out.push('"');
+            rest = tail;
+        } else if let Some(tail) = after.strip_prefix("&apos;") {
+            out.push('\'');
+            rest = tail;
+        } else {
+            out.push('&');
+            rest = &after[1..];
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn bytes_to_hex(bytes: &[u8]) -> String {
@@ -547,5 +574,17 @@ mod tests {
         assert!(decoded.contains("jobid=\"123\""));
         assert!(decoded.contains("package=\"com.example\""));
         assert!(decoded.contains("</job-info>"));
+    }
+
+    #[test]
+    fn unescape_xml_single_pass() {
+        assert_eq!(unescape_xml("&amp;lt;"), "&lt;");
+        assert_eq!(unescape_xml("&lt;a attr=&quot;x&apos;&gt;"), "<a attr=\"x'>");
+    }
+
+    #[test]
+    fn xml_to_abx_rejects_unterminated_attr() {
+        let err = xml_to_abx("<root a=\"unterminated").unwrap_err();
+        assert!(err.to_string().contains("unterminated"));
     }
 }

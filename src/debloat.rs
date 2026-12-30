@@ -390,7 +390,6 @@ pub fn scan_extracted_targets(dir: &Path) -> Result<(PathBuf, Vec<AppTarget>)> {
     let candidates: Vec<RawCandidate> = grouped.into_values().collect();
     let cache_path = workspace.join("config").join("debloat_labels.json");
     let mut cache = load_label_cache(&cache_path);
-    let has_aapt2 = true; // pure-Rust apk_meta reader (falls back to aapt2 only if needed)
 
     let jobs = std::thread::available_parallelism()
         .map(usize::from)
@@ -425,10 +424,8 @@ pub fn scan_extracted_targets(dir: &Path) -> Result<(PathBuf, Vec<AppTarget>)> {
                     && *sz == apk_size
                 {
                     (p.clone(), l.clone())
-                } else if has_aapt2 {
-                    extract_apk_badging(&c.first_apk)
                 } else {
-                    (String::new(), String::new())
+                    extract_apk_badging(&c.first_apk)
                 };
                 let (parent_path, entry_name) = split_parent(&c.rel_path);
                 let target = AppTarget {
@@ -455,7 +452,7 @@ pub fn scan_extracted_targets(dir: &Path) -> Result<(PathBuf, Vec<AppTarget>)> {
     let mut cache_dirty = false;
     for (key, sz, pkg, label, target) in results {
         let needs_update = !matches!(cache.get(&key), Some((old_sz, _, _)) if *old_sz == sz);
-        if needs_update && has_aapt2 {
+        if needs_update {
             cache.insert(key, (sz, pkg, label));
             cache_dirty = true;
         }
@@ -512,7 +509,20 @@ pub fn apply_extracted_debloat(
                 fs::remove_file(&dst)?;
             }
         }
-        fs::rename(&src, &dst)?;
+        if let Err(err) = fs::rename(&src, &dst) {
+            // Cross-device rename (EXDEV): copy then remove source.
+            if err.raw_os_error() == Some(18) {
+                if src.is_dir() {
+                    copy_dir_recursive(&src, &dst)?;
+                    fs::remove_dir_all(&src)?;
+                } else {
+                    fs::copy(&src, &dst)?;
+                    fs::remove_file(&src)?;
+                }
+            } else {
+                return Err(err.into());
+            }
+        }
         saved_bytes += t.logical_bytes;
         removed_apps.push(format!("[{}] {}", t.partition, t.path));
         by_part
@@ -1164,16 +1174,22 @@ fn write_dir_entries_in_place(
     let orig_tail_len = orig_size % blksz;
     let orig_full_len = orig_size - orig_tail_len;
 
-    let (new_blocks, new_size) = pack_dir_blocks(entries, blksz);
+    let (new_blocks, new_size) = pack_dir_blocks(entries, blksz)?;
 
     match inode.layout {
         EROFS_INODE_FLAT_PLAIN => {
             let base = u64::from(inode.raw_blkaddr) * u64::from(sb.block_size);
+            let orig_blks = orig_size.div_ceil(blksz);
+            if new_blocks.len() > orig_blks {
+                return Err(Error::InvalidFormat(format!(
+                    "directory grew from {orig_blks} to {} block(s); refusing to overwrite adjacent data",
+                    new_blocks.len()
+                )));
+            }
             for (i, blk) in new_blocks.iter().enumerate() {
                 file.write_all_at(blk, base + (i * blksz) as u64)?;
             }
             let zero = vec![0u8; blksz];
-            let orig_blks = orig_size.div_ceil(blksz);
             for i in new_blocks.len()..orig_blks {
                 file.write_all_at(&zero, base + (i * blksz) as u64)?;
             }
@@ -1183,8 +1199,15 @@ fn write_dir_entries_in_place(
             let new_tail_len = new_size % blksz;
             let base = u64::from(inode.raw_blkaddr) * u64::from(sb.block_size);
             let tail_off = inode_off + inode.inode_size + inode.xattr_size;
-            let max_inline = blksz - ((inode.inode_size + inode.xattr_size) as usize % blksz);
+            let rem = (inode.inode_size + inode.xattr_size) as usize % blksz;
+            let max_inline = if rem == 0 { 0 } else { blksz - rem };
 
+            let orig_full_blks = orig_full_len / blksz;
+            if full_blks > orig_full_blks {
+                return Err(Error::InvalidFormat(format!(
+                    "directory grew from {orig_full_blks} to {full_blks} full block(s); refusing to overwrite adjacent data"
+                )));
+            }
             if new_tail_len > max_inline {
                 return Err(Error::InvalidFormat(
                     "restored directory tail exceeds inline inode capacity".into(),
@@ -1207,7 +1230,6 @@ fn write_dir_entries_in_place(
             }
 
             // Zero any previously used full blocks that are now empty.
-            let orig_full_blks = orig_full_len / blksz;
             if full_blks < orig_full_blks {
                 let zero = vec![0u8; blksz];
                 for i in full_blks..orig_full_blks {
@@ -1243,9 +1265,12 @@ fn update_superblock_inos_and_csum(
     let mut blk = vec![0u8; sb_len];
     file.read_exact_at(&mut blk, EROFS_SUPER_OFFSET)?;
     blk[16..24].copy_from_slice(&new_inos.to_le_bytes());
-    blk[4..8].copy_from_slice(&0u32.to_le_bytes());
-    let csum = crc32c_raw(&blk);
-    blk[4..8].copy_from_slice(&csum.to_le_bytes());
+    const EROFS_FEATURE_COMPAT_SB_CHKSUM: u32 = 0x0000_0001;
+    if sb.feature_compat & EROFS_FEATURE_COMPAT_SB_CHKSUM != 0 {
+        blk[4..8].copy_from_slice(&0u32.to_le_bytes());
+        let csum = crc32c_raw(&blk);
+        blk[4..8].copy_from_slice(&csum.to_le_bytes());
+    }
     file.write_all_at(&blk, EROFS_SUPER_OFFSET)?;
     Ok(())
 }
@@ -1325,7 +1350,7 @@ fn read_dir_entries_with_dots(
     Ok(out)
 }
 
-fn pack_dir_blocks(dirents: &[(String, u64, u8)], blksz: usize) -> (Vec<Vec<u8>>, usize) {
+fn pack_dir_blocks(dirents: &[(String, u64, u8)], blksz: usize) -> Result<(Vec<Vec<u8>>, usize)> {
     let mut blocks = Vec::new();
     let mut i = 0usize;
 
@@ -1341,6 +1366,12 @@ fn pack_dir_blocks(dirents: &[(String, u64, u8)], blksz: usize) -> (Vec<Vec<u8>>
             }
             names_len = next_names;
             end += 1;
+        }
+        if end == i {
+            return Err(Error::InvalidFormat(format!(
+                "directory entry '{}' exceeds EROFS block size ({blksz})",
+                dirents[i].0
+            )));
         }
         let count = end - i;
         let mut name_cursor = count * 12;
@@ -1373,7 +1404,7 @@ fn pack_dir_blocks(dirents: &[(String, u64, u8)], blksz: usize) -> (Vec<Vec<u8>>
         (blocks.len() - 1) * blksz + last_name_start + last_name_len
     };
 
-    (blocks, total_size)
+    Ok((blocks, total_size))
 }
 
 fn find_dir_nid(file: &File, sb: &ErofsSuperblock, path: &str) -> Result<u64> {
@@ -1533,7 +1564,30 @@ fn split_parent(path: &str) -> (String, String) {
     }
 }
 
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if from.is_dir() && !from.is_symlink() {
+            copy_dir_recursive(&from, &to)?;
+        } else {
+            fs::copy(&from, &to)?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn fast_copy_file(src_path: &Path, dst_path: &Path) -> Result<()> {
+    if src_path == dst_path
+        || matches!(
+            (fs::canonicalize(src_path), fs::canonicalize(dst_path)),
+            (Ok(a), Ok(b)) if a == b
+        )
+    {
+        return Ok(());
+    }
     let src = File::open(src_path)?;
     let dst = File::create(dst_path)?;
     let len = src.metadata()?.len();
@@ -1857,5 +1911,13 @@ application-label-id:'Chrome'\n";
         assert!(matches_target_query(&t, "com.android"));
         assert!(matches_target_query(&t, "product_a"));
         assert!(!matches_target_query(&t, "firefox"));
+    }
+
+    #[test]
+    fn pack_dir_blocks_errors_on_oversized_dirent() {
+        let big = "a".repeat(4090);
+        let dirents = vec![(big, 1u64, 1u8)];
+        let err = pack_dir_blocks(&dirents, 4096).unwrap_err();
+        assert!(err.to_string().contains("exceeds EROFS block size"));
     }
 }
