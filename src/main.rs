@@ -149,6 +149,7 @@ fn run() -> Result<()> {
         "patch-cil" => cmd_patch_cil(&args[1..]),
         "apk-dump" => cmd_apk_dump(&args[1..]),
         "diff" => cmd_diff(&args[1..]),
+        "compare" => cmd_compare(&args[1..]),
         "test-brightness" => cmd_test_brightness(&args[1..]),
         "test-fp" => cmd_test_fp(),
         "archive-fix" => cmd_archive_fix(&args[1..]),
@@ -3182,6 +3183,58 @@ fn mib(bytes: u64) -> f64 {
     bytes as f64 / (1024.0 * 1024.0)
 }
 
+fn cmd_compare(args: &[String]) -> Result<()> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut show_added = false;
+    let mut show_removed = false;
+    let mut show_modified = false;
+    let mut summary_only = false;
+
+    for arg in args {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "Usage: opreker compare <dir_a> <dir_b> [--added] [--removed] [--modified] [--summary]"
+                );
+                return Ok(());
+            }
+            "--added" => show_added = true,
+            "--removed" => show_removed = true,
+            "--modified" => show_modified = true,
+            "--summary" => summary_only = true,
+            other if other.starts_with('-') => {
+                return Err(Error::InvalidFormat(format!(
+                    "unknown compare option: {other}"
+                )));
+            }
+            _ => dirs.push(PathBuf::from(arg)),
+        }
+    }
+
+    if dirs.len() != 2 {
+        return Err(Error::InvalidFormat(
+            "usage: opreker compare <dir_a> <dir_b> [--added] [--removed] [--modified] [--summary]"
+                .into(),
+        ));
+    }
+
+    if !show_added && !show_removed && !show_modified {
+        show_added = true;
+        show_removed = true;
+        show_modified = true;
+    }
+
+    let report = opreker::compare::compare_dirs(&dirs[0], &dirs[1])?;
+    opreker::compare::print_compare_report(
+        &report,
+        show_added,
+        show_removed,
+        show_modified,
+        summary_only,
+    );
+    Ok(())
+}
+
 fn print_usage() {
     println!(
         "opreker - fast pure-Rust Android super.img & EROFS unpacker/repacker\n\
@@ -3200,6 +3253,7 @@ fn print_usage() {
            opreker patch-cil <file.cil> [--mlstrustedobject <t1,t2>] [--dontaudit \"src tgt class perm\"] [-o <out.cil>]\n\
            opreker apk-dump <file.apk> [--file <xml>] [--strings [--filter <text>]]\n\
            opreker diff <file_a> <file_b>\n\
+           opreker compare <dir_a> <dir_b> [--added] [--removed] [--modified] [--summary]\n\
            opreker test-brightness [--steps 5,10,25,...] [--settle-ms 450]\n\
            opreker test-fp\n\
            opreker archive-fix <workspace> <name> --stock <file>... --edited <file>...\n\

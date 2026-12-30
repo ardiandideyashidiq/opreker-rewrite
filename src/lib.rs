@@ -5,6 +5,7 @@ pub mod adb;
 pub mod apk_align;
 pub mod apk_meta;
 pub mod apk_sign;
+pub mod compare;
 pub mod debloat;
 pub mod dex;
 pub mod diag;
