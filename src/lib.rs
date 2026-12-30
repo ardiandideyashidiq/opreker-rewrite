@@ -12,6 +12,7 @@ pub mod erofs;
 pub mod erofs_fsck;
 pub mod erofs_writer;
 pub mod erofs_zmap;
+pub mod ext4;
 pub mod extract;
 pub mod fastboot;
 pub mod fs_utils;

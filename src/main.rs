@@ -20,6 +20,7 @@ use opreker::diag::{
     patch_cil_mlstrustedobject, run_brightness_test, run_fp_test,
 };
 use opreker::erofs::{dump_erofs_path, is_empty_or_zero_image, is_erofs_image, unpack_erofs};
+use opreker::ext4::{dump_ext4_path, is_ext4_image, unpack_ext4};
 use opreker::erofs_writer::{repack_erofs_lz4_pure, repack_erofs_pure};
 use opreker::extract::{extract_partitions, is_partition_all_holes};
 use opreker::logo::{
@@ -193,6 +194,9 @@ fn cmd_unpack(cfg: UnpackArgs) -> Result<()> {
     if is_erofs_image(&cfg.target) {
         return cmd_unpack_erofs(&cfg);
     }
+    if is_ext4_image(&cfg.target) {
+        return cmd_unpack_ext4(&cfg);
+    }
     cmd_unpack_super(cfg)
 }
 
@@ -206,7 +210,7 @@ fn cmd_unpack_dir(cfg: &UnpackArgs) -> Result<()> {
         if path.extension().and_then(|e| e.to_str()) != Some("img") {
             continue;
         }
-        if !is_erofs_image(&path) {
+        if !is_erofs_image(&path) && !is_ext4_image(&path) {
             continue;
         }
         let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
@@ -219,7 +223,7 @@ fn cmd_unpack_dir(cfg: &UnpackArgs) -> Result<()> {
 
     if images.is_empty() {
         return Err(Error::InvalidFormat(format!(
-            "no EROFS *.img files found in {}",
+            "no EROFS or ext4 *.img files found in {}",
             cfg.target.display()
         )));
     }
@@ -236,27 +240,33 @@ fn cmd_unpack_dir(cfg: &UnpackArgs) -> Result<()> {
     let reports = pool.install(|| {
         images
             .par_iter()
-            .map(|img| {
+            .map(|img| -> Result<(PathBuf, usize, String, std::time::Duration, PathBuf)> {
                 let stem = img.file_stem().and_then(|s| s.to_str()).unwrap_or("out");
                 let rootfs_dir = base_out.join("extracted").join(stem);
                 let meta_path = base_out.join("config").join(stem).join("meta.json");
-                unpack_erofs(img, &rootfs_dir, &meta_path)
+                if is_ext4_image(img) {
+                    let r = unpack_ext4(img, &rootfs_dir, &meta_path)?;
+                    Ok((r.image_path, r.entry_count, r.mount_point, r.elapsed, r.out_dir))
+                } else {
+                    let r = unpack_erofs(img, &rootfs_dir, &meta_path)?;
+                    Ok((r.image_path, r.entry_count, r.mount_point, r.elapsed, r.out_dir))
+                }
             })
             .collect::<Result<Vec<_>>>()
     })?;
 
-    for r in &reports {
+    for (image_path, entry_count, mount_point, elapsed, out_dir) in &reports {
         println!(
             "  {:<20} {:>5} entries  {:<14} {:.3}s -> {}",
-            r.image_path.file_name().and_then(|s| s.to_str()).unwrap_or(""),
-            r.entry_count,
-            r.mount_point,
-            r.elapsed.as_secs_f64(),
-            r.out_dir.display()
+            image_path.file_name().and_then(|s| s.to_str()).unwrap_or(""),
+            entry_count,
+            mount_point,
+            elapsed.as_secs_f64(),
+            out_dir.display()
         );
     }
     println!(
-        "Unpacked {} EROFS images in {:.3}s",
+        "Unpacked {} images in {:.3}s",
         reports.len(),
         total_start.elapsed().as_secs_f64()
     );
@@ -319,6 +329,36 @@ fn cmd_unpack_erofs(cfg: &UnpackArgs) -> Result<()> {
     let report = unpack_erofs(&cfg.target, &rootfs_dir, &meta_path)?;
     println!(
         "Unpacked {} ({} entries, mount_point={}) in {:.3}s -> {} (meta: {})",
+        report.image_path.display(),
+        report.entry_count,
+        report.mount_point,
+        report.elapsed.as_secs_f64(),
+        report.out_dir.display(),
+        meta_path.display()
+    );
+    Ok(())
+}
+
+fn cmd_unpack_ext4(cfg: &UnpackArgs) -> Result<()> {
+    let stem = cfg
+        .target
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("unpacked_ext4");
+    let workspace = cfg
+        .target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let rootfs_dir = cfg
+        .out_dir
+        .clone()
+        .unwrap_or_else(|| workspace.join("extracted").join(stem));
+    let meta_path = workspace.join("config").join(stem).join("meta.json");
+
+    let report = unpack_ext4(&cfg.target, &rootfs_dir, &meta_path)?;
+    println!(
+        "Unpacked ext4 {} ({} entries, mount_point={}) in {:.3}s -> {} (meta: {})",
         report.image_path.display(),
         report.entry_count,
         report.mount_point,
@@ -1012,8 +1052,13 @@ fn cmd_dump(cfg: DumpArgs) -> Result<()> {
         _ => PathBuf::from(format!("{img_stem}_dump")),
     });
 
+    let is_ext4 = is_ext4_image(&cfg.image_path);
     for path in &cfg.paths {
-        let extracted = dump_erofs_path(&cfg.image_path, path, &out_dir)?;
+        let extracted = if is_ext4 {
+            dump_ext4_path(&cfg.image_path, path, &out_dir)?
+        } else {
+            dump_erofs_path(&cfg.image_path, path, &out_dir)?
+        };
         println!("  {} -> {}", path, extracted.display());
     }
     println!(
