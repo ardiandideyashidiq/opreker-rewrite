@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use crate::erofs::{ErofsSuperblock, FsEntryMeta, ImageMeta, infer_mount_point};
 use crate::progress::spinner;
@@ -48,6 +48,7 @@ const EXT4_FEATURE_INCOMPAT_64BIT: u32 = 0x0080;
 
 /// Inode flags.
 const EXT4_EXTENTS_FL: u32 = 0x0008_0000;
+const EXT4_INLINE_DATA_FL: u32 = 0x1000_0000;
 
 /// Directory entry checksum tail file_type sentinel.
 const EXT4_FT_DIR_CSUM: u8 = 0xDE;
@@ -102,9 +103,8 @@ struct Ext4Inode {
     mtime: u64,
     flags: u32,
     file_acl: u64,
-    extra_isize: u16,
     i_block: [u8; 60],
-    offset: u64,
+    ibody_xattr: Vec<u8>,
 }
 
 #[derive(Debug, Clone)]
@@ -202,13 +202,29 @@ pub fn read_superblock(file: &File) -> Result<Ext4Superblock> {
     let volume_name = String::from_utf8_lossy(&vol_raw[..vol_end]).into_owned();
 
     // Group descriptor table immediately follows the superblock block.
+    let file_len = file.metadata()?.len();
     let gdt_block = if block_size == 1024 { 2u64 } else { 1u64 };
-    let gdt_off = gdt_block * u64::from(block_size);
-    let num_groups = blocks_count
+    let gdt_off = gdt_block
+        .checked_mul(u64::from(block_size))
+        .ok_or_else(|| Error::InvalidFormat("ext4 GDT offset overflow".into()))?;
+    let num_groups_u64 = blocks_count
         .saturating_sub(u64::from(first_data_block))
-        .div_ceil(u64::from(blocks_per_group)) as usize;
+        .div_ceil(u64::from(blocks_per_group));
     let dsz = usize::from(desc_size);
-    let mut gdt_buf = vec![0u8; num_groups * dsz];
+    let gdt_len_u64 = num_groups_u64
+        .checked_mul(dsz as u64)
+        .ok_or_else(|| Error::InvalidFormat("ext4 GDT size overflow".into()))?;
+    let gdt_end = gdt_off
+        .checked_add(gdt_len_u64)
+        .ok_or_else(|| Error::InvalidFormat("ext4 GDT end overflow".into()))?;
+    if gdt_end > file_len {
+        return Err(Error::InvalidFormat(format!(
+            "ext4 group descriptor table ({num_groups_u64} groups, {gdt_len_u64} bytes) exceeds image size ({file_len} bytes)"
+        )));
+    }
+    let num_groups = usize::try_from(num_groups_u64)
+        .map_err(|_| Error::InvalidFormat("ext4 group count exceeds platform usize".into()))?;
+    let mut gdt_buf = vec![0u8; gdt_len_u64 as usize];
     file.read_exact_at(&mut gdt_buf, gdt_off)?;
 
     let mut group_inode_tables = Vec::with_capacity(num_groups);
@@ -456,8 +472,13 @@ fn read_inode(file: &File, sb: &Ext4Superblock, ino: u32) -> Result<Ext4Inode> {
             "ext4 block group {group} missing for inode {ino}"
         ))
     })?;
-    let off = table_blk * u64::from(sb.block_size)
-        + (offset_in_group as u64) * u64::from(sb.inode_size);
+    let table_off = block_byte_offset(sb, table_blk)?;
+    let inode_rel_off = (offset_in_group as u64)
+        .checked_mul(u64::from(sb.inode_size))
+        .ok_or_else(|| Error::InvalidFormat("ext4 inode offset overflow".into()))?;
+    let off = table_off
+        .checked_add(inode_rel_off)
+        .ok_or_else(|| Error::InvalidFormat("ext4 inode byte offset overflow".into()))?;
 
     let mut raw = vec![0u8; usize::from(sb.inode_size)];
     file.read_exact_at(&mut raw, off)?;
@@ -484,6 +505,12 @@ fn read_inode(file: &File, sb: &Ext4Superblock, ino: u32) -> Result<Ext4Inode> {
     } else {
         0
     };
+    let extra_start = EXT4_GOOD_OLD_INODE_SIZE + usize::from(extra_isize);
+    let ibody_xattr = if extra_start + 4 < raw.len() {
+        raw[extra_start..].to_vec()
+    } else {
+        Vec::new()
+    };
 
     Ok(Ext4Inode {
         mode,
@@ -493,9 +520,8 @@ fn read_inode(file: &File, sb: &Ext4Superblock, ino: u32) -> Result<Ext4Inode> {
         mtime,
         flags,
         file_acl: (file_acl_hi << 32) | file_acl_lo,
-        extra_isize,
         i_block,
-        offset: off,
+        ibody_xattr,
     })
 }
 
@@ -665,7 +691,7 @@ fn dump_dir_recursive(
 }
 
 fn read_dir_entries(file: &File, sb: &Ext4Superblock, inode: &Ext4Inode) -> Result<Vec<(String, u32)>> {
-    let data = read_inode_bytes(file, sb, inode)?;
+    let data = read_inode_bytes(file, sb, inode, 64 * 1024 * 1024)?;
     let blksz = sb.block_size as usize;
     let mut out = Vec::new();
     let mut blk_start = 0usize;
@@ -683,7 +709,14 @@ fn read_dir_entries(file: &File, sb: &Ext4Superblock, inode: &Ext4Inode) -> Resu
                 break;
             }
             if child_ino != 0 && file_type != EXT4_FT_DIR_CSUM && name_len > 0 && pos + 8 + name_len <= pos + rec_len {
-                let name = String::from_utf8_lossy(&data[pos + 8..pos + 8 + name_len]).into_owned();
+                let raw_name = &data[pos + 8..pos + 8 + name_len];
+                if raw_name.contains(&b'/') || raw_name.contains(&0) {
+                    return Err(Error::InvalidFormat(format!(
+                        "ext4 directory entry contains invalid path character: {:?}",
+                        String::from_utf8_lossy(raw_name)
+                    )));
+                }
+                let name = String::from_utf8_lossy(raw_name).into_owned();
                 if name != "." && name != ".." {
                     out.push((name, child_ino));
                 }
@@ -696,14 +729,35 @@ fn read_dir_entries(file: &File, sb: &Ext4Superblock, inode: &Ext4Inode) -> Resu
 }
 
 fn read_symlink_bytes(file: &File, sb: &Ext4Superblock, inode: &Ext4Inode) -> Result<Vec<u8>> {
+    if (inode.flags & EXT4_INLINE_DATA_FL) != 0 {
+        return Err(Error::InvalidFormat(
+            "ext4 inline data (EXT4_INLINE_DATA_FL) is not yet supported".into(),
+        ));
+    }
     if inode.size <= 60 && (inode.flags & EXT4_EXTENTS_FL) == 0 {
         Ok(inode.i_block[..inode.size as usize].to_vec())
     } else {
-        read_inode_bytes(file, sb, inode)
+        read_inode_bytes(file, sb, inode, 4096)
     }
 }
 
-fn read_inode_bytes(file: &File, sb: &Ext4Superblock, inode: &Ext4Inode) -> Result<Vec<u8>> {
+fn read_inode_bytes(
+    file: &File,
+    sb: &Ext4Superblock,
+    inode: &Ext4Inode,
+    max_bytes: u64,
+) -> Result<Vec<u8>> {
+    let img_max = sb
+        .blocks_count
+        .checked_mul(u64::from(sb.block_size))
+        .unwrap_or(max_bytes)
+        .min(max_bytes);
+    if inode.size > img_max {
+        return Err(Error::InvalidFormat(format!(
+            "ext4 inode size ({}) exceeds safety limit ({img_max})",
+            inode.size
+        )));
+    }
     let mut out = Vec::with_capacity(inode.size as usize);
     write_inode_data(file, sb, inode, &mut out)?;
     Ok(out)
@@ -711,12 +765,24 @@ fn read_inode_bytes(file: &File, sb: &Ext4Superblock, inode: &Ext4Inode) -> Resu
 
 fn extract_regular_file(file: &File, sb: &Ext4Superblock, inode: &Ext4Inode, dest: &Path) -> Result<()> {
     let out_file = File::create(dest)?;
-    let mut writer = BufWriter::with_capacity(256 * 1024, out_file);
+    let buf_cap = (inode.size as usize).clamp(4096, 256 * 1024);
+    let mut writer = BufWriter::with_capacity(buf_cap, out_file);
     write_inode_data(file, sb, inode, &mut writer)?;
     writer.flush()?;
     let perm_mode = (inode.mode & 0o777) | 0o600;
     let _ = fs::set_permissions(dest, fs::Permissions::from_mode(perm_mode));
     Ok(())
+}
+
+fn block_byte_offset(sb: &Ext4Superblock, blk: u64) -> Result<u64> {
+    if blk >= sb.blocks_count {
+        return Err(Error::InvalidFormat(format!(
+            "ext4 block {blk} out of bounds (blocks_count={})",
+            sb.blocks_count
+        )));
+    }
+    blk.checked_mul(u64::from(sb.block_size))
+        .ok_or_else(|| Error::InvalidFormat("ext4 block byte offset overflow".into()))
 }
 
 fn write_inode_data<W: Write>(
@@ -725,6 +791,11 @@ fn write_inode_data<W: Write>(
     inode: &Ext4Inode,
     writer: &mut W,
 ) -> Result<()> {
+    if (inode.flags & EXT4_INLINE_DATA_FL) != 0 {
+        return Err(Error::InvalidFormat(
+            "ext4 inline data (EXT4_INLINE_DATA_FL) is not yet supported".into(),
+        ));
+    }
     if inode.size == 0 {
         return Ok(());
     }
@@ -738,11 +809,19 @@ fn write_inode_data<W: Write>(
         extents.sort_by_key(|e| e.logical);
 
         let mut cur_logical = 0u64;
-        let mut buf = vec![0u8; 256 * 1024];
+        let copy_buf_len = (inode.size as usize).clamp(4096, 256 * 1024);
+        let mut buf = vec![0u8; copy_buf_len];
         for ext in extents {
             let ext_start = u64::from(ext.logical);
+            if ext_start < cur_logical {
+                return Err(Error::InvalidFormat(format!(
+                    "overlapping ext4 extents at logical block {ext_start} (cursor at {cur_logical})"
+                )));
+            }
             if ext_start > cur_logical {
-                let hole_bytes = (ext_start - cur_logical) * blksz;
+                let hole_bytes = (ext_start - cur_logical)
+                    .checked_mul(blksz)
+                    .ok_or_else(|| Error::InvalidFormat("ext4 hole size overflow".into()))?;
                 let n = hole_bytes.min(remaining);
                 write_zeros(writer, n, &mut buf)?;
                 remaining -= n;
@@ -751,15 +830,20 @@ fn write_inode_data<W: Write>(
                     break;
                 }
             }
-            let ext_bytes = u64::from(ext.len) * blksz;
+            let ext_bytes = u64::from(ext.len)
+                .checked_mul(blksz)
+                .ok_or_else(|| Error::InvalidFormat("ext4 extent byte length overflow".into()))?;
             let n = ext_bytes.min(remaining);
             if ext.unwritten || ext.physical == 0 {
                 write_zeros(writer, n, &mut buf)?;
             } else {
-                copy_range(file, ext.physical * blksz, n, writer, &mut buf)?;
+                let phys_off = block_byte_offset(sb, ext.physical)?;
+                copy_range(file, phys_off, n, writer, &mut buf)?;
             }
             remaining -= n;
-            cur_logical += u64::from(ext.len);
+            cur_logical = cur_logical
+                .checked_add(u64::from(ext.len))
+                .ok_or_else(|| Error::InvalidFormat("ext4 logical cursor overflow".into()))?;
             if remaining == 0 {
                 break;
             }
@@ -775,7 +859,8 @@ fn write_inode_data<W: Write>(
             if phys == 0 {
                 buf[..want].fill(0);
             } else {
-                file.read_exact_at(&mut buf[..want], phys * blksz)?;
+                let phys_off = block_byte_offset(sb, phys)?;
+                file.read_exact_at(&mut buf[..want], phys_off)?;
             }
             writer.write_all(&buf[..want])?;
             remaining -= want as u64;
@@ -835,7 +920,8 @@ fn collect_extents(
             let leaf_lo = u64::from(read_u32_le(node, off + 4));
             let leaf_hi = u64::from(read_u16_le(node, off + 8));
             let leaf_blk = (leaf_hi << 32) | leaf_lo;
-            file.read_exact_at(&mut child_buf, leaf_blk * u64::from(sb.block_size))?;
+            let leaf_off = block_byte_offset(sb, leaf_blk)?;
+            file.read_exact_at(&mut child_buf, leaf_off)?;
             collect_extents(file, sb, &child_buf, depth_guard + 1, out)?;
         }
     }
@@ -855,29 +941,34 @@ fn resolve_legacy_block(
     let idx = logical - 12;
     if idx < ptrs_per_blk {
         let ind = u64::from(read_u32_le(i_block, 12 * 4));
-        return read_indirect_ptr(file, sb.block_size, ind, idx);
+        return read_indirect_ptr(file, sb, ind, idx);
     }
     let idx = idx - ptrs_per_blk;
     let dind_cap = ptrs_per_blk * ptrs_per_blk;
     if idx < dind_cap {
         let dind = u64::from(read_u32_le(i_block, 13 * 4));
-        let ind = read_indirect_ptr(file, sb.block_size, dind, idx / ptrs_per_blk)?;
-        return read_indirect_ptr(file, sb.block_size, ind, idx % ptrs_per_blk);
+        let ind = read_indirect_ptr(file, sb, dind, idx / ptrs_per_blk)?;
+        return read_indirect_ptr(file, sb, ind, idx % ptrs_per_blk);
     }
     let idx = idx - dind_cap;
     let tind = u64::from(read_u32_le(i_block, 14 * 4));
-    let dind = read_indirect_ptr(file, sb.block_size, tind, idx / dind_cap)?;
+    let dind = read_indirect_ptr(file, sb, tind, idx / dind_cap)?;
     let rem = idx % dind_cap;
-    let ind = read_indirect_ptr(file, sb.block_size, dind, rem / ptrs_per_blk)?;
-    read_indirect_ptr(file, sb.block_size, ind, rem % ptrs_per_blk)
+    let ind = read_indirect_ptr(file, sb, dind, rem / ptrs_per_blk)?;
+    read_indirect_ptr(file, sb, ind, rem % ptrs_per_blk)
 }
 
-fn read_indirect_ptr(file: &File, block_size: u32, table_blk: u64, index: u64) -> Result<u64> {
+fn read_indirect_ptr(file: &File, sb: &Ext4Superblock, table_blk: u64, index: u64) -> Result<u64> {
     if table_blk == 0 {
         return Ok(0);
     }
+    let base = block_byte_offset(sb, table_blk)?;
+    let entry_off = index
+        .checked_mul(4)
+        .and_then(|d| base.checked_add(d))
+        .ok_or_else(|| Error::InvalidFormat("ext4 indirect pointer offset overflow".into()))?;
     let mut b = [0u8; 4];
-    file.read_exact_at(&mut b, table_blk * u64::from(block_size) + index * 4)?;
+    file.read_exact_at(&mut b, entry_off)?;
     Ok(u64::from(u32::from_le_bytes(b)))
 }
 
@@ -889,21 +980,21 @@ fn read_xattrs(
     let mut selinux = None;
     let mut xattrs = BTreeMap::new();
 
-    // 1. Inline (ibody) extended attributes.
-    let extra_start = EXT4_GOOD_OLD_INODE_SIZE + usize::from(inode.extra_isize);
-    let total_isize = usize::from(sb.inode_size);
-    if extra_start + 4 < total_isize {
-        let mut ibody = vec![0u8; total_isize - extra_start];
-        file.read_exact_at(&mut ibody, inode.offset + extra_start as u64)?;
-        if read_u32_le(&ibody, 0) == EXT4_XATTR_MAGIC {
-            parse_xattr_region(&ibody[4..], &ibody[4..], &mut selinux, &mut xattrs);
-        }
+    // 1. Inline (ibody) extended attributes reused from `read_inode`.
+    if inode.ibody_xattr.len() >= 4 && read_u32_le(&inode.ibody_xattr, 0) == EXT4_XATTR_MAGIC {
+        parse_xattr_region(
+            &inode.ibody_xattr[4..],
+            &inode.ibody_xattr[4..],
+            &mut selinux,
+            &mut xattrs,
+        );
     }
 
     // 2. External extended attribute block.
-    if inode.file_acl != 0 && inode.file_acl < sb.blocks_count {
+    if inode.file_acl != 0 {
+        let acl_off = block_byte_offset(sb, inode.file_acl)?;
         let mut blk = vec![0u8; sb.block_size as usize];
-        file.read_exact_at(&mut blk, inode.file_acl * u64::from(sb.block_size))?;
+        file.read_exact_at(&mut blk, acl_off)?;
         if blk.len() >= 32 && read_u32_le(&blk, 0) == EXT4_XATTR_MAGIC {
             parse_xattr_region(&blk[32..], &blk, &mut selinux, &mut xattrs);
         }
@@ -919,7 +1010,7 @@ fn parse_xattr_region(
     xattrs: &mut BTreeMap<String, String>,
 ) {
     let mut pos = 0usize;
-    while pos + 16 <= entries_buf.len() {
+    while pos.checked_add(16).is_some_and(|e| e <= entries_buf.len()) {
         let name_len = usize::from(entries_buf[pos]);
         let name_index = entries_buf[pos + 1];
         let value_offs = usize::from(read_u16_le(entries_buf, pos + 2));
@@ -930,23 +1021,30 @@ fn parse_xattr_region(
             break;
         }
         let name_start = pos + 16;
-        let name_end = name_start + name_len;
+        let Some(name_end) = name_start.checked_add(name_len) else {
+            break;
+        };
         if name_end > entries_buf.len() {
             break;
         }
-        if value_inum == 0 && value_offs + value_size <= value_base.len() {
-            let prefix = match name_index {
-                1 => "user.",
-                2 => "system.posix_acl_access",
-                3 => "system.posix_acl_default",
-                4 => "trusted.",
-                6 => "security.",
-                7 => "system.",
-                _ => "",
-            };
-            let raw_name = String::from_utf8_lossy(&entries_buf[name_start..name_end]);
-            let full_name = format!("{prefix}{raw_name}");
-            let raw_val = &value_base[value_offs..value_offs + value_size];
+        let prefix = match name_index {
+            1 => "user.",
+            2 => "system.posix_acl_access",
+            3 => "system.posix_acl_default",
+            4 => "trusted.",
+            6 => "security.",
+            7 => "system.",
+            _ => "",
+        };
+        let raw_name = String::from_utf8_lossy(&entries_buf[name_start..name_end]);
+        let full_name = format!("{prefix}{raw_name}");
+
+        if value_inum != 0 {
+            warn!(xattr = %full_name, value_inum, "skipping ext4 EA-inode xattr (not yet implemented)");
+        } else if let Some(val_end) = value_offs.checked_add(value_size)
+            && val_end <= value_base.len()
+        {
+            let raw_val = &value_base[value_offs..val_end];
 
             if full_name == "security.selinux" {
                 let trimmed = raw_val
@@ -959,9 +1057,14 @@ fn parse_xattr_region(
                 }
             } else if let Ok(s) = std::str::from_utf8(raw_val) {
                 xattrs.insert(full_name, s.trim_end_matches('\0').to_string());
+            } else {
+                debug!(xattr = %full_name, len = raw_val.len(), "skipping non-UTF-8 ext4 xattr");
             }
         }
-        pos = (name_end + 3) & !3;
+        let Some(next_pos) = name_end.checked_add(3).map(|v| v & !3) else {
+            break;
+        };
+        pos = next_pos;
     }
 }
 
@@ -1170,6 +1273,40 @@ mod tests {
         let dump_dir = tmp.join("dump");
         let dumped = dump_ext4_path(&img_path, "/build.prop", &dump_dir).unwrap();
         assert_eq!(fs::read_to_string(dumped).unwrap(), "ro.vendor.test=1\n");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ext4_rejects_path_traversal_and_inline_data() {
+        let tmp = std::env::temp_dir().join(format!("opreker_ext4_sec_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // 1. Directory entry with '/' must be rejected.
+        let mut img = build_minimal_ext4();
+        let dir = &mut img[4 * 4096..5 * 4096];
+        write_dir_entry(dir, 24, 11, b"bad/name", 1, 20);
+        let p_trav = tmp.join("trav.img");
+        fs::write(&p_trav, &img).unwrap();
+        let f = File::open(&p_trav).unwrap();
+        let sb = read_superblock(&f).unwrap();
+        let root_inode = read_inode(&f, &sb, EXT4_ROOT_INO).unwrap();
+        let err = read_dir_entries(&f, &sb, &root_inode).unwrap_err();
+        assert!(err.to_string().contains("invalid path character"));
+
+        // 2. Inode with EXT4_INLINE_DATA_FL must return a clear error.
+        let mut img2 = build_minimal_ext4();
+        let ino11 = 2 * 4096 + 10 * 256;
+        put_u32(&mut img2, ino11 + 0x20, EXT4_INLINE_DATA_FL);
+        let p_inl = tmp.join("inline.img");
+        fs::write(&p_inl, &img2).unwrap();
+        let f2 = File::open(&p_inl).unwrap();
+        let sb2 = read_superblock(&f2).unwrap();
+        let inl_inode = read_inode(&f2, &sb2, 11).unwrap();
+        let mut out = Vec::new();
+        let err2 = write_inode_data(&f2, &sb2, &inl_inode, &mut out).unwrap_err();
+        assert!(err2.to_string().contains("EXT4_INLINE_DATA_FL"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

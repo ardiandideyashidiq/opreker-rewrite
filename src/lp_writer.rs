@@ -111,15 +111,24 @@ pub fn pack_super(opts: &PackSuperOptions) -> Result<PackSuperReport> {
             parts_in.iter().map(|p| p.name.clone()).collect();
         for p in parts_in {
             let b_name = p.name.strip_suffix("_a").map(|base| format!("{base}_b"));
+            let b_group = if let Some(base) = p.group.strip_suffix("_a") {
+                let candidate = format!("{base}_b");
+                if groups.iter().any(|(n, _)| n == &candidate) {
+                    candidate
+                } else if groups.iter().any(|(n, _)| n == "main_b") {
+                    "main_b".to_string()
+                } else {
+                    "default".to_string()
+                }
+            } else if groups.iter().any(|(n, _)| n == "main_b") {
+                "main_b".to_string()
+            } else {
+                "default".to_string()
+            };
             with_b.push(p);
             if let Some(bn) = b_name
                 && !existing.contains(&bn)
             {
-                let b_group = if groups.iter().any(|(n, _)| n == "main_b") {
-                    "main_b".to_string()
-                } else {
-                    "default".to_string()
-                };
                 with_b.push(SuperPartSpec {
                     name: bn,
                     group: b_group,
@@ -136,6 +145,7 @@ pub fn pack_super(opts: &PackSuperOptions) -> Result<PackSuperReport> {
     let mut cur_byte = FIRST_LOGICAL_SECTOR * LP_SECTOR_SIZE;
     let mut placed = Vec::with_capacity(parts_in.len());
     let mut extents: Vec<(u64, u64)> = Vec::new(); // (num_sectors, start_sector)
+    let mut group_used: Vec<u64> = vec![0; groups.len()];
 
     for mut spec in parts_in {
         if let Some(ref img) = spec.image {
@@ -149,25 +159,48 @@ pub fn pack_super(opts: &PackSuperOptions) -> Result<PackSuperReport> {
                 )));
             }
         }
-        let group_idx = groups
-            .iter()
-            .position(|(n, _)| n == &spec.group)
-            .unwrap_or(0) as u32;
+        let group_idx = if spec.group.is_empty() || spec.group == "default" {
+            0
+        } else {
+            groups
+                .iter()
+                .position(|(n, _)| n == &spec.group)
+                .ok_or_else(|| {
+                    Error::InvalidFormat(format!(
+                        "partition '{}' references unknown group '{}'",
+                        spec.name, spec.group
+                    ))
+                })?
+        };
+        let used = group_used[group_idx]
+            .checked_add(spec.size_bytes)
+            .ok_or_else(|| Error::InvalidFormat("group size overflow".into()))?;
+        let group_max = groups[group_idx].1;
+        if group_max > 0 && used > group_max {
+            return Err(Error::InvalidFormat(format!(
+                "group '{}' exceeded max_size ({used} > {group_max} bytes) adding partition '{}'",
+                groups[group_idx].0, spec.name
+            )));
+        }
+        group_used[group_idx] = used;
+
         let first_extent_idx = extents.len() as u32;
         let (num_extents, start_byte) = if spec.size_bytes > 0 {
             let start_b = cur_byte;
             let n_sec = spec.size_bytes / LP_SECTOR_SIZE;
             let s_sec = start_b / LP_SECTOR_SIZE;
             extents.push((n_sec, s_sec));
-            let next = start_b.saturating_add(spec.size_bytes);
-            cur_byte = align_up(next, ALIGN_BYTES);
+            let next = start_b
+                .checked_add(spec.size_bytes)
+                .ok_or_else(|| Error::InvalidFormat("super partition offset overflow".into()))?;
+            cur_byte = checked_align_up(next, ALIGN_BYTES)?;
             (1u32, start_b)
         } else {
             (0u32, 0u64)
         };
         placed.push(PlacedPart {
             spec,
-            group_idx,
+            group_idx: group_idx as u32,
             first_extent_idx,
             num_extents,
             start_byte,
@@ -189,7 +222,7 @@ pub fn pack_super(opts: &PackSuperOptions) -> Result<PackSuperReport> {
         &groups,
         &opts.super_name,
         opts.device_size,
-    );
+    )?;
     let header_block = build_header_v1_2(
         &tables,
         placed.len() as u32,
@@ -214,22 +247,34 @@ pub fn pack_super(opts: &PackSuperOptions) -> Result<PackSuperReport> {
     }
     meta_slot.resize(opts.metadata_max_size as usize, 0);
 
-    // Prepare metadata region (0 .. first 1 MiB) in memory.
-    let meta_end = META_BASE_OFFSET + u64::from(opts.metadata_max_size) * u64::from(opts.metadata_slots);
+    // Prepare metadata region (0 .. first 1 MiB) in memory: primary slots followed by backup slots.
+    let single_slots_bytes = u64::from(opts.metadata_max_size)
+        .checked_mul(u64::from(opts.metadata_slots))
+        .ok_or_else(|| Error::InvalidFormat("LP metadata slot size overflow".into()))?;
+    let total_slots_bytes = single_slots_bytes
+        .checked_mul(2)
+        .ok_or_else(|| Error::InvalidFormat("LP metadata total size overflow".into()))?;
+    let meta_end = META_BASE_OFFSET
+        .checked_add(total_slots_bytes)
+        .ok_or_else(|| Error::InvalidFormat("LP metadata end offset overflow".into()))?;
     if meta_end > ALIGN_BYTES {
         return Err(Error::InvalidFormat(
-            "LP metadata slots exceed 1 MiB first_logical_sector".into(),
+            "LP primary + backup metadata slots exceed 1 MiB first_logical_sector".into(),
         ));
     }
-    let meta_region_len = meta_end.div_ceil(BLOCK_SIZE) * BLOCK_SIZE;
+    let meta_region_len = checked_align_up(meta_end, BLOCK_SIZE)?;
     let mut meta_region = vec![0u8; meta_region_len as usize];
     meta_region[GEOM_OFFSET as usize..GEOM_OFFSET as usize + geom_block.len()]
         .copy_from_slice(&geom_block);
     meta_region[GEOM_BACKUP_OFFSET as usize..GEOM_BACKUP_OFFSET as usize + geom_block.len()]
         .copy_from_slice(&geom_block);
     for slot in 0..opts.metadata_slots {
-        let off = META_BASE_OFFSET as usize + slot as usize * opts.metadata_max_size as usize;
-        meta_region[off..off + meta_slot.len()].copy_from_slice(&meta_slot);
+        let primary_off = META_BASE_OFFSET as usize + slot as usize * opts.metadata_max_size as usize;
+        meta_region[primary_off..primary_off + meta_slot.len()].copy_from_slice(&meta_slot);
+        let backup_off = META_BASE_OFFSET as usize
+            + single_slots_bytes as usize
+            + slot as usize * opts.metadata_max_size as usize;
+        meta_region[backup_off..backup_off + meta_slot.len()].copy_from_slice(&meta_slot);
     }
 
     if let Some(parent) = opts.out_path.parent()
@@ -508,12 +553,12 @@ fn build_tables(
     groups: &[(String, u64)],
     super_name: &str,
     device_size: u64,
-) -> Vec<u8> {
+) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     // 1. partitions (52 bytes each)
     for p in placed {
         let mut e = [0u8; 52];
-        write_fixed_name(&mut e[0..36], &p.spec.name);
+        write_fixed_name(&mut e[0..36], &p.spec.name, "partition")?;
         let attrs = if p.spec.readonly { LP_PARTITION_ATTR_READONLY } else { 0 };
         e[36..40].copy_from_slice(&attrs.to_le_bytes());
         e[40..44].copy_from_slice(&p.first_extent_idx.to_le_bytes());
@@ -533,7 +578,7 @@ fn build_tables(
     // 3. groups (48 bytes each)
     for (gname, gmax) in groups {
         let mut g = [0u8; 48];
-        write_fixed_name(&mut g[0..36], gname);
+        write_fixed_name(&mut g[0..36], gname, "group")?;
         g[36..40].copy_from_slice(&0u32.to_le_bytes()); // flags
         g[40..48].copy_from_slice(&gmax.to_le_bytes());
         out.extend_from_slice(&g);
@@ -544,10 +589,10 @@ fn build_tables(
     d[8..12].copy_from_slice(&(ALIGN_BYTES as u32).to_le_bytes());
     d[12..16].copy_from_slice(&0u32.to_le_bytes()); // alignment_offset
     d[16..24].copy_from_slice(&device_size.to_le_bytes());
-    write_fixed_name(&mut d[24..60], super_name);
+    write_fixed_name(&mut d[24..60], super_name, "block device")?;
     d[60..64].copy_from_slice(&0u32.to_le_bytes()); // flags
     out.extend_from_slice(&d);
-    out
+    Ok(out)
 }
 
 fn build_header_v1_2(
@@ -589,15 +634,29 @@ fn write_desc(dst: &mut [u8], offset: u32, num_entries: u32, entry_size: u32) {
     dst[8..12].copy_from_slice(&entry_size.to_le_bytes());
 }
 
-fn write_fixed_name(dst: &mut [u8], name: &str) {
+fn write_fixed_name(dst: &mut [u8], name: &str, kind: &str) -> Result<()> {
     let bytes = name.as_bytes();
-    let n = bytes.len().min(dst.len().saturating_sub(1));
-    dst[..n].copy_from_slice(&bytes[..n]);
+    let max_len = dst.len().saturating_sub(1);
+    if bytes.len() > max_len {
+        return Err(Error::InvalidFormat(format!(
+            "LP {kind} name '{name}' exceeds {max_len} bytes ({} bytes)",
+            bytes.len()
+        )));
+    }
+    dst[..bytes.len()].copy_from_slice(bytes);
+    Ok(())
 }
 
 #[inline]
 fn align_up(v: u64, align: u64) -> u64 {
     v.div_ceil(align) * align
+}
+
+#[inline]
+fn checked_align_up(v: u64, align: u64) -> Result<u64> {
+    v.div_ceil(align)
+        .checked_mul(align)
+        .ok_or_else(|| Error::InvalidFormat("alignment overflow".into()))
 }
 
 /// Parse decimal or `0x`-prefixed hexadecimal byte size.
@@ -615,3 +674,124 @@ pub fn parse_size_arg(s: &str) -> Result<u64> {
 /// Convenience helper for writing a byte slice cleanly with `Write`.
 #[allow(dead_code)]
 fn _unused_write_check(_: &mut impl Write) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lp::LpMetadata;
+    use crate::sparse::ImageMap;
+
+    #[test]
+    fn pack_super_writes_primary_and_backup_slots() {
+        let dir = std::env::temp_dir().join(format!("opreker_lpw_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let part_img = dir.join("vendor_a.img");
+        fs::write(&part_img, vec![0xAB; 4096]).unwrap();
+        let out_img = dir.join("super.img");
+
+        let max_size = 65536u32;
+        let slots = 2u32;
+        let opts = PackSuperOptions {
+            device_size: 4 * 1024 * 1024,
+            super_name: "super".into(),
+            metadata_max_size: max_size,
+            metadata_slots: slots,
+            virtual_ab: true,
+            sparse: false,
+            include_empty_b: true,
+            groups: vec![("qti_a".into(), 2 * 1024 * 1024), ("qti_b".into(), 2 * 1024 * 1024)],
+            partitions: vec![SuperPartSpec {
+                name: "vendor_a".into(),
+                group: "qti_a".into(),
+                image: Some(part_img),
+                size_bytes: 0,
+                readonly: true,
+            }],
+            out_path: out_img.clone(),
+        };
+
+        pack_super(&opts).unwrap();
+
+        let data = fs::read(&out_img).unwrap();
+        let p0 = META_BASE_OFFSET as usize;
+        let p1 = p0 + max_size as usize;
+        let b0 = p0 + (slots * max_size) as usize;
+        let b1 = b0 + max_size as usize;
+
+        assert_eq!(&data[p0..p0 + 4], &LP_METADATA_HEADER_MAGIC.to_le_bytes());
+        assert_eq!(&data[p0..p0 + max_size as usize], &data[p1..p1 + max_size as usize]);
+        assert_eq!(&data[p0..p0 + max_size as usize], &data[b0..b0 + max_size as usize]);
+        assert_eq!(&data[p0..p0 + max_size as usize], &data[b1..b1 + max_size as usize]);
+
+        // Round-trip parse and verify checksums pass.
+        let mut f = File::open(&out_img).unwrap();
+        let map = ImageMap::parse(&mut f).unwrap();
+        let lp = LpMetadata::parse(&f, &map).unwrap();
+        assert_eq!(lp.partitions.len(), 2);
+        assert_eq!(lp.partitions[0].name, "vendor_a");
+        assert_eq!(lp.partitions[1].name, "vendor_b");
+        assert_eq!(lp.partitions[1].group_index, 2); // qti_b
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pack_super_enforces_group_limits_unknown_group_and_name_length() {
+        let dir = std::env::temp_dir().join(format!("opreker_lpw_err_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let part_img = dir.join("p.img");
+        fs::write(&part_img, vec![0u8; 8192]).unwrap();
+        let base = PackSuperOptions {
+            device_size: 4 * 1024 * 1024,
+            super_name: "super".into(),
+            metadata_max_size: 65536,
+            metadata_slots: 1,
+            virtual_ab: false,
+            sparse: false,
+            include_empty_b: false,
+            groups: vec![("small_a".into(), 4096)],
+            partitions: vec![],
+            out_path: dir.join("super.img"),
+        };
+
+        // Group max_size exceeded
+        let mut o1 = base.clone();
+        o1.partitions.push(SuperPartSpec {
+            name: "p_a".into(),
+            group: "small_a".into(),
+            image: Some(part_img.clone()),
+            size_bytes: 0,
+            readonly: true,
+        });
+        assert!(pack_super(&o1).is_err());
+
+        // Unknown group
+        let mut o2 = base.clone();
+        o2.partitions.push(SuperPartSpec {
+            name: "p_a".into(),
+            group: "nonexistent".into(),
+            image: Some(part_img.clone()),
+            size_bytes: 0,
+            readonly: true,
+        });
+        assert!(pack_super(&o2).is_err());
+
+        // Partition name > 35 bytes
+        let mut o3 = base;
+        o3.groups = vec![("big_a".into(), 2 * 1024 * 1024)];
+        o3.partitions.push(SuperPartSpec {
+            name: "a".repeat(36),
+            group: "big_a".into(),
+            image: Some(part_img),
+            size_bytes: 0,
+            readonly: true,
+        });
+        assert!(pack_super(&o3).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

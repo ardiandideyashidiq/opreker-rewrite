@@ -4,9 +4,10 @@
 //! added / removed / modified / identical, and avoids reading file contents when
 //! sizes differ (falling back to chunked byte-by-byte comparison with early exit).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Read;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -39,6 +40,8 @@ impl EntryKind {
 pub struct TreeEntry {
     pub kind: EntryKind,
     pub size: u64,
+    pub mode: u32,
+    pub rdev: u64,
 }
 
 /// Reason a path present in both trees differs.
@@ -48,6 +51,13 @@ pub enum ModifyReason {
     SizeChanged { from: u64, to: u64 },
     ContentChanged { size: u64 },
     SymlinkTargetChanged { from: PathBuf, to: PathBuf },
+    ModeChanged { from: u32, to: u32 },
+    SpecialChanged {
+        from_mode: u32,
+        to_mode: u32,
+        from_rdev: u64,
+        to_rdev: u64,
+    },
 }
 
 /// A single modified entry between two partition trees.
@@ -99,46 +109,69 @@ pub fn compare_dirs(dir_a: &Path, dir_b: &Path) -> Result<CompareReport> {
     let map_a = res_a?;
     let map_b = res_b?;
 
-    let mut all_paths: BTreeSet<&str> = BTreeSet::new();
-    for k in map_a.keys() {
-        all_paths.insert(k.as_str());
-    }
-    for k in map_b.keys() {
-        all_paths.insert(k.as_str());
-    }
-
     let mut added = Vec::new();
     let mut removed = Vec::new();
     let mut added_bytes = 0u64;
     let mut removed_bytes = 0u64;
     let mut common: Vec<(&str, &TreeEntry, &TreeEntry)> = Vec::new();
 
-    for rel in all_paths {
-        match (map_a.get(rel), map_b.get(rel)) {
-            (None, Some(eb)) => {
-                if eb.kind == EntryKind::File {
-                    added_bytes += eb.size;
+    // Two-pointer merge over the already-sorted BTreeMaps (no redundant BTreeSet).
+    let mut iter_a = map_a.iter().peekable();
+    let mut iter_b = map_b.iter().peekable();
+    loop {
+        match (iter_a.peek(), iter_b.peek()) {
+            (Some(&(ka, ea)), Some(&(kb, eb))) => match ka.cmp(kb) {
+                std::cmp::Ordering::Less => {
+                    if ea.kind == EntryKind::File {
+                        removed_bytes += ea.size;
+                    }
+                    removed.push(SingleEntry {
+                        rel_path: ka.clone(),
+                        kind: ea.kind,
+                        size: ea.size,
+                    });
+                    iter_a.next();
                 }
-                added.push(SingleEntry {
-                    rel_path: rel.to_string(),
-                    kind: eb.kind,
-                    size: eb.size,
-                });
-            }
-            (Some(ea), None) => {
+                std::cmp::Ordering::Greater => {
+                    if eb.kind == EntryKind::File {
+                        added_bytes += eb.size;
+                    }
+                    added.push(SingleEntry {
+                        rel_path: kb.clone(),
+                        kind: eb.kind,
+                        size: eb.size,
+                    });
+                    iter_b.next();
+                }
+                std::cmp::Ordering::Equal => {
+                    common.push((ka.as_str(), ea, eb));
+                    iter_a.next();
+                    iter_b.next();
+                }
+            },
+            (Some(&(ka, ea)), None) => {
                 if ea.kind == EntryKind::File {
                     removed_bytes += ea.size;
                 }
                 removed.push(SingleEntry {
-                    rel_path: rel.to_string(),
+                    rel_path: ka.clone(),
                     kind: ea.kind,
                     size: ea.size,
                 });
+                iter_a.next();
             }
-            (Some(ea), Some(eb)) => {
-                common.push((rel, ea, eb));
+            (None, Some(&(kb, eb))) => {
+                if eb.kind == EntryKind::File {
+                    added_bytes += eb.size;
+                }
+                added.push(SingleEntry {
+                    rel_path: kb.clone(),
+                    kind: eb.kind,
+                    size: eb.size,
+                });
+                iter_b.next();
             }
-            (None, None) => unreachable!(),
+            (None, None) => break,
         }
     }
 
@@ -156,7 +189,34 @@ pub fn compare_dirs(dir_a: &Path, dir_b: &Path) -> Result<CompareReport> {
                 }));
             }
             match ea.kind {
-                EntryKind::Dir | EntryKind::Other => Ok(None),
+                EntryKind::Dir => {
+                    if (ea.mode & 0o7777) != (eb.mode & 0o7777) {
+                        Ok(Some(ModifiedEntry {
+                            rel_path: (*rel).to_string(),
+                            reason: ModifyReason::ModeChanged {
+                                from: ea.mode & 0o7777,
+                                to: eb.mode & 0o7777,
+                            },
+                        }))
+                    } else {
+                        Ok(None)
+                    }
+                }
+                EntryKind::Other => {
+                    if ea.mode != eb.mode || ea.rdev != eb.rdev {
+                        Ok(Some(ModifiedEntry {
+                            rel_path: (*rel).to_string(),
+                            reason: ModifyReason::SpecialChanged {
+                                from_mode: ea.mode,
+                                to_mode: eb.mode,
+                                from_rdev: ea.rdev,
+                                to_rdev: eb.rdev,
+                            },
+                        }))
+                    } else {
+                        Ok(None)
+                    }
+                }
                 EntryKind::Symlink => {
                     let ta = fs::read_link(dir_a.join(rel))?;
                     let tb = fs::read_link(dir_b.join(rel))?;
@@ -179,18 +239,25 @@ pub fn compare_dirs(dir_a: &Path, dir_b: &Path) -> Result<CompareReport> {
                             },
                         }));
                     }
-                    if ea.size == 0 {
-                        return Ok(None);
+                    if ea.size > 0 {
+                        let same = files_equal(&dir_a.join(rel), &dir_b.join(rel), ea.size)?;
+                        if !same {
+                            return Ok(Some(ModifiedEntry {
+                                rel_path: (*rel).to_string(),
+                                reason: ModifyReason::ContentChanged { size: ea.size },
+                            }));
+                        }
                     }
-                    let same = files_equal(&dir_a.join(rel), &dir_b.join(rel))?;
-                    if same {
-                        Ok(None)
-                    } else {
-                        Ok(Some(ModifiedEntry {
+                    if (ea.mode & 0o7777) != (eb.mode & 0o7777) {
+                        return Ok(Some(ModifiedEntry {
                             rel_path: (*rel).to_string(),
-                            reason: ModifyReason::ContentChanged { size: ea.size },
-                        }))
+                            reason: ModifyReason::ModeChanged {
+                                from: ea.mode & 0o7777,
+                                to: eb.mode & 0o7777,
+                            },
+                        }));
                     }
+                    Ok(None)
                 }
             }
         })
@@ -249,7 +316,15 @@ fn walk_dir_parallel(root: &Path, dir: &Path) -> Result<Vec<(String, TreeEntry)>
         } else {
             (EntryKind::Other, meta.len())
         };
-        out.push((rel, TreeEntry { kind, size }));
+        out.push((
+            rel,
+            TreeEntry {
+                kind,
+                size,
+                mode: meta.mode(),
+                rdev: meta.rdev(),
+            },
+        ));
     }
 
     if !subdirs.is_empty() {
@@ -265,20 +340,20 @@ fn walk_dir_parallel(root: &Path, dir: &Path) -> Result<Vec<(String, TreeEntry)>
     Ok(out)
 }
 
-fn files_equal(path_a: &Path, path_b: &Path) -> Result<bool> {
-    const CHUNK: usize = 256 * 1024;
+fn files_equal(path_a: &Path, path_b: &Path, file_size: u64) -> Result<bool> {
+    let chunk = (file_size as usize).clamp(4096, 64 * 1024);
     let mut fa = File::open(path_a)?;
     let mut fb = File::open(path_b)?;
-    let mut ba = vec![0u8; CHUNK];
-    let mut bb = vec![0u8; CHUNK];
+    let mut ba = vec![0u8; chunk];
+    let mut bb = vec![0u8; chunk];
     loop {
         let na = fa.read(&mut ba)?;
+        if na == 0 {
+            return Ok(fb.read(&mut bb[..1])? == 0);
+        }
         let nb = read_exact_up_to(&mut fb, &mut bb[..na])?;
         if na != nb || ba[..na] != bb[..nb] {
             return Ok(false);
-        }
-        if na == 0 {
-            return Ok(true);
         }
     }
 }
@@ -376,6 +451,20 @@ pub fn print_compare_report(
                         m.rel_path,
                         from.display(),
                         to.display()
+                    );
+                }
+                ModifyReason::ModeChanged { from, to } => {
+                    println!("  ~ {} [mode: 0o{from:04o} -> 0o{to:04o}]", m.rel_path);
+                }
+                ModifyReason::SpecialChanged {
+                    from_mode,
+                    to_mode,
+                    from_rdev,
+                    to_rdev,
+                } => {
+                    println!(
+                        "  ~ {} [special: mode 0o{from_mode:o}/rdev {from_rdev} -> mode 0o{to_mode:o}/rdev {to_rdev}]",
+                        m.rel_path
                     );
                 }
             }

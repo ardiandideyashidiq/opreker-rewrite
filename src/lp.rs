@@ -2,6 +2,7 @@
 
 use std::fs::File;
 
+use crate::fs_utils::Sha256;
 use crate::sparse::ImageMap;
 use crate::{Error, Result};
 
@@ -64,46 +65,153 @@ pub struct LpMetadata {
 impl LpMetadata {
     /// Read and parse LP metadata from `file` using the given virtual [`ImageMap`].
     pub fn parse(file: &File, map: &ImageMap) -> Result<Self> {
-        let (geometry, header_offset) = find_geometry_and_header_offset(file, map)?;
+        let geometry = find_geometry(file, map)?;
+        let slot_count = u64::from(geometry.metadata_slot_count.max(1));
+        let max_size = u64::from(geometry.metadata_max_size);
+        let base_off = LP_PARTITION_RESERVED_BYTES + LP_METADATA_GEOMETRY_SIZE * 2;
 
-        let mut hdr_min = [0u8; LP_METADATA_HEADER_V1_0_SIZE];
-        map.read_exact_at(file, header_offset, &mut hdr_min)?;
-
-        let magic = read_u32_le(&hdr_min, 0);
-        if magic != LP_METADATA_HEADER_MAGIC {
-            return Err(Error::InvalidFormat(format!(
-                "invalid LP metadata header magic at {header_offset:#x}: {magic:#x}"
-            )));
+        // Try primary slots first, then backup slots.
+        let mut candidates = Vec::new();
+        if max_size > 0 {
+            for slot in 0..slot_count {
+                if let Some(off) = slot.checked_mul(max_size).and_then(|d| base_off.checked_add(d)) {
+                    candidates.push(off);
+                }
+            }
+            for slot in 0..slot_count {
+                if let Some(off) = slot_count
+                    .checked_add(slot)
+                    .and_then(|s| s.checked_mul(max_size))
+                    .and_then(|d| base_off.checked_add(d))
+                {
+                    candidates.push(off);
+                }
+            }
+        } else {
+            candidates.push(base_off);
         }
 
-        let major_version = read_u16_le(&hdr_min, 4);
-        let minor_version = read_u16_le(&hdr_min, 6);
-        let header_size = read_u32_le(&hdr_min, 8) as usize;
-        let tables_size = read_u32_le(&hdr_min, 44) as usize;
-
-        if header_size < LP_METADATA_HEADER_V1_0_SIZE
-            || (major_version == 10 && minor_version >= 2 && header_size < LP_METADATA_HEADER_V1_2_SIZE)
-        {
-            return Err(Error::InvalidFormat(format!(
-                "invalid LP header size {header_size} for version {major_version}.{minor_version}"
-            )));
+        let mut last_err = None;
+        for header_offset in candidates {
+            match parse_metadata_at(file, map, geometry, header_offset) {
+                Ok(meta) => return Ok(meta),
+                Err(e) => last_err = Some(e),
+            }
         }
 
-        let part_desc = TableDesc::parse(&hdr_min, 80);
-        let ext_desc = TableDesc::parse(&hdr_min, 92);
-
-        let mut tables = vec![0u8; tables_size];
-        map.read_exact_at(file, header_offset + header_size as u64, &mut tables)?;
-
-        let partitions = parse_partitions(&tables, part_desc, ext_desc)?;
-
-        Ok(Self {
-            major_version,
-            minor_version,
-            geometry,
-            partitions,
-        })
+        Err(last_err.unwrap_or_else(|| {
+            Error::InvalidFormat("no valid LP metadata header slot found".into())
+        }))
     }
+}
+
+fn parse_metadata_at(
+    file: &File,
+    map: &ImageMap,
+    geometry: LpGeometry,
+    header_offset: u64,
+) -> Result<LpMetadata> {
+    let hdr_end = header_offset
+        .checked_add(LP_METADATA_HEADER_V1_0_SIZE as u64)
+        .ok_or_else(|| Error::InvalidFormat("LP header offset overflow".into()))?;
+    if hdr_end > map.virtual_size {
+        return Err(Error::InvalidFormat(format!(
+            "LP header at {header_offset:#x} exceeds image size"
+        )));
+    }
+
+    let mut hdr_min = [0u8; LP_METADATA_HEADER_V1_0_SIZE];
+    map.read_exact_at(file, header_offset, &mut hdr_min)?;
+
+    let magic = read_u32_le(&hdr_min, 0);
+    if magic != LP_METADATA_HEADER_MAGIC {
+        return Err(Error::InvalidFormat(format!(
+            "invalid LP metadata header magic at {header_offset:#x}: {magic:#x}"
+        )));
+    }
+
+    let major_version = read_u16_le(&hdr_min, 4);
+    let minor_version = read_u16_le(&hdr_min, 6);
+    let header_size = read_u32_le(&hdr_min, 8) as usize;
+    let tables_size = read_u32_le(&hdr_min, 44) as usize;
+
+    if header_size < LP_METADATA_HEADER_V1_0_SIZE
+        || (major_version == 10 && minor_version >= 2 && header_size < LP_METADATA_HEADER_V1_2_SIZE)
+    {
+        return Err(Error::InvalidFormat(format!(
+            "invalid LP header size {header_size} for version {major_version}.{minor_version}"
+        )));
+    }
+
+    if geometry.metadata_max_size > 0 {
+        let total = header_size
+            .checked_add(tables_size)
+            .ok_or_else(|| Error::InvalidFormat("LP metadata size overflow".into()))?;
+        if total > geometry.metadata_max_size as usize {
+            return Err(Error::InvalidFormat(format!(
+                "LP metadata ({total} bytes) exceeds metadata_max_size ({})",
+                geometry.metadata_max_size
+            )));
+        }
+    }
+
+    let tables_off = header_offset
+        .checked_add(header_size as u64)
+        .ok_or_else(|| Error::InvalidFormat("LP tables offset overflow".into()))?;
+    let tables_end = tables_off
+        .checked_add(tables_size as u64)
+        .ok_or_else(|| Error::InvalidFormat("LP tables end overflow".into()))?;
+    if tables_end > map.virtual_size {
+        return Err(Error::InvalidFormat(format!(
+            "LP tables [{tables_off:#x}, {tables_end:#x}) exceed image size {:#x}",
+            map.virtual_size
+        )));
+    }
+
+    // Read full header for checksum verification if present.
+    let mut full_hdr = vec![0u8; header_size];
+    map.read_exact_at(file, header_offset, &mut full_hdr)?;
+    let stored_hdr_csum = &full_hdr[12..44];
+    if !is_all_zero(stored_hdr_csum) {
+        let mut hdr_for_hash = full_hdr.clone();
+        hdr_for_hash[12..44].fill(0);
+        let computed = Sha256::digest(&hdr_for_hash);
+        if computed.as_slice() != stored_hdr_csum {
+            return Err(Error::InvalidFormat(format!(
+                "LP metadata header SHA-256 checksum mismatch at {header_offset:#x}"
+            )));
+        }
+    }
+
+    let part_desc = TableDesc::parse(&hdr_min, 80);
+    let ext_desc = TableDesc::parse(&hdr_min, 92);
+
+    let mut tables = vec![0u8; tables_size];
+    map.read_exact_at(file, tables_off, &mut tables)?;
+
+    let stored_tables_csum = &hdr_min[48..80];
+    if !is_all_zero(stored_tables_csum) {
+        let computed = Sha256::digest(&tables);
+        if computed.as_slice() != stored_tables_csum {
+            return Err(Error::InvalidFormat(format!(
+                "LP metadata tables SHA-256 checksum mismatch at {header_offset:#x}"
+            )));
+        }
+    }
+
+    let partitions = parse_partitions(&tables, part_desc, ext_desc)?;
+
+    Ok(LpMetadata {
+        major_version,
+        minor_version,
+        geometry,
+        partitions,
+    })
+}
+
+#[inline]
+fn is_all_zero(bytes: &[u8]) -> bool {
+    bytes.iter().all(|&b| b == 0)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -144,38 +252,56 @@ impl TableDesc {
     }
 }
 
-fn find_geometry_and_header_offset(file: &File, map: &ImageMap) -> Result<(LpGeometry, u64)> {
+fn find_geometry(file: &File, map: &ImageMap) -> Result<LpGeometry> {
     // Primary geometry at 0x1000 (after 4 KiB reserved region), backup at 0x2000.
     let candidates = [
-        (
-            LP_PARTITION_RESERVED_BYTES,
-            LP_PARTITION_RESERVED_BYTES + LP_METADATA_GEOMETRY_SIZE * 2,
-        ),
-        (
-            LP_PARTITION_RESERVED_BYTES + LP_METADATA_GEOMETRY_SIZE,
-            LP_PARTITION_RESERVED_BYTES + LP_METADATA_GEOMETRY_SIZE * 2,
-        ),
+        LP_PARTITION_RESERVED_BYTES,
+        LP_PARTITION_RESERVED_BYTES + LP_METADATA_GEOMETRY_SIZE,
     ];
 
     let mut geom_buf = [0u8; LP_METADATA_GEOMETRY_STRUCT_SIZE];
-    for (geom_off, hdr_off) in candidates {
+    for geom_off in candidates {
         if geom_off + geom_buf.len() as u64 > map.virtual_size {
             continue;
         }
         map.read_exact_at(file, geom_off, &mut geom_buf)?;
-        if read_u32_le(&geom_buf, 0) == LP_METADATA_GEOMETRY_MAGIC {
-            let geometry = LpGeometry {
-                metadata_max_size: read_u32_le(&geom_buf, 40),
-                metadata_slot_count: read_u32_le(&geom_buf, 44),
-                logical_block_size: read_u32_le(&geom_buf, 48),
-            };
-            return Ok((geometry, hdr_off));
+        if read_u32_le(&geom_buf, 0) != LP_METADATA_GEOMETRY_MAGIC {
+            continue;
         }
+        let stored_csum = &geom_buf[8..40];
+        if !is_all_zero(stored_csum) {
+            let mut geom_for_hash = geom_buf;
+            geom_for_hash[8..40].fill(0);
+            let computed = Sha256::digest(&geom_for_hash);
+            if computed.as_slice() != stored_csum {
+                continue;
+            }
+        }
+        return Ok(LpGeometry {
+            metadata_max_size: read_u32_le(&geom_buf, 40),
+            metadata_slot_count: read_u32_le(&geom_buf, 44),
+            logical_block_size: read_u32_le(&geom_buf, 48),
+        });
     }
 
     Err(Error::InvalidFormat(
-        "LP metadata geometry magic not found in image".into(),
+        "LP metadata geometry magic not found or checksum invalid in image".into(),
     ))
+}
+
+fn validate_partition_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+    {
+        return Err(Error::InvalidFormat(format!(
+            "invalid LP partition name: {name:?}"
+        )));
+    }
+    Ok(())
 }
 
 fn parse_partitions(
@@ -183,6 +309,37 @@ fn parse_partitions(
     part_desc: TableDesc,
     ext_desc: TableDesc,
 ) -> Result<Vec<LpPartition>> {
+    if part_desc.num_entries > 0 {
+        if part_desc.entry_size < 52 {
+            return Err(Error::InvalidFormat(format!(
+                "LP partition entry size {} too small",
+                part_desc.entry_size
+            )));
+        }
+        let max_parts = tables.len().saturating_sub(part_desc.offset) / part_desc.entry_size;
+        if part_desc.num_entries > max_parts {
+            return Err(Error::InvalidFormat(format!(
+                "LP partition table entry count {} exceeds table bounds (max {max_parts})",
+                part_desc.num_entries
+            )));
+        }
+    }
+    if ext_desc.num_entries > 0 {
+        if ext_desc.entry_size < 24 {
+            return Err(Error::InvalidFormat(format!(
+                "LP extent entry size {} too small",
+                ext_desc.entry_size
+            )));
+        }
+        let max_exts = tables.len().saturating_sub(ext_desc.offset) / ext_desc.entry_size;
+        if ext_desc.num_entries > max_exts {
+            return Err(Error::InvalidFormat(format!(
+                "LP extent table entry count {} exceeds table bounds (max {max_exts})",
+                ext_desc.num_entries
+            )));
+        }
+    }
+
     let mut partitions = Vec::with_capacity(part_desc.num_entries);
 
     for i in 0..part_desc.num_entries {
@@ -190,10 +347,21 @@ fn parse_partitions(
         let name_bytes = &rec[..36];
         let name_end = name_bytes.iter().position(|&b| b == 0).unwrap_or(36);
         let name = String::from_utf8_lossy(&name_bytes[..name_end]).into_owned();
+        validate_partition_name(&name)?;
         let attributes = read_u32_le(rec, 36);
         let first_extent = read_u32_le(rec, 40) as usize;
         let num_extents = read_u32_le(rec, 44) as usize;
         let group_index = read_u32_le(rec, 48);
+
+        let end_extent = first_extent
+            .checked_add(num_extents)
+            .ok_or_else(|| Error::InvalidFormat("LP extent range overflow".into()))?;
+        if end_extent > ext_desc.num_entries {
+            return Err(Error::InvalidFormat(format!(
+                "partition '{name}' extent range [{first_extent}, {end_extent}) exceeds extent count {}",
+                ext_desc.num_entries
+            )));
+        }
 
         let mut extents = Vec::with_capacity(num_extents);
         let mut size_bytes = 0u64;

@@ -92,6 +92,7 @@ pub fn discover_merge_candidates(
     raw_images.sort();
 
     let mut matched = Vec::new();
+    let mut seen_mounts = HashSet::new();
     for img in raw_images {
         let stem = img.file_stem().and_then(|s| s.to_str()).unwrap_or("");
         let mount_name = infer_mount_point(&img);
@@ -110,6 +111,12 @@ pub fn discover_merge_candidates(
         let mount_path = rootfs_dir.join(mount_rel);
         if !mount_path.is_dir() {
             continue;
+        }
+        if !seen_mounts.insert(mount_rel.to_string()) {
+            return Err(Error::InvalidFormat(format!(
+                "duplicate merge target mount '/{mount_rel}' (conflict with {})",
+                img.display()
+            )));
         }
         matched.push((mount_rel.to_string(), img));
     }
@@ -155,7 +162,9 @@ pub fn merge_partitions(
 
         for (mount_name, img_path) in &candidates {
             let (_sb, entries) = scan_erofs_meta(img_path)?;
-            let has_prop = entries.contains_key("/etc/build.prop");
+            let has_prop = entries
+                .get("/etc/build.prop")
+                .is_some_and(|e| e.kind == "file");
             let import_line = format!("/{mount_name}/etc/build.prop");
             let (imp, skip) = if has_prop {
                 if existing_imports.contains(&import_line) {
@@ -270,20 +279,26 @@ pub fn merge_partitions(
     fs::write(meta_path, target_meta.to_json().to_pretty_string())?;
 
     // Step 3: Add idempotent `import /<mount_name>/etc/build.prop` lines to target build.prop.
-    if let Some(ref bp_path) = build_prop_path
-        && !prop_mounts.is_empty()
-    {
-        let bp_content = fs::read_to_string(bp_path)?;
-        let (updated, added_imports, already_present) =
-            ensure_build_prop_imports(&bp_content, &prop_mounts);
-        fs::write(bp_path, updated)?;
-        for info in &mut merged_info {
-            if added_imports.contains(&info.name) {
-                info.props_imported = 1;
-            } else if already_present.contains(&info.name) {
-                info.props_skipped_conflict = 1;
+    if let Some(ref bp_path) = build_prop_path {
+        if !prop_mounts.is_empty() {
+            let bp_content = fs::read_to_string(bp_path)?;
+            let (updated, added_imports, already_present) =
+                ensure_build_prop_imports(&bp_content, &prop_mounts);
+            fs::write(bp_path, updated)?;
+            for info in &mut merged_info {
+                if added_imports.contains(&info.name) {
+                    info.props_imported = 1;
+                } else if already_present.contains(&info.name) {
+                    info.props_skipped_conflict = 1;
+                }
             }
         }
+    } else if !prop_mounts.is_empty() {
+        warn!(
+            target = %rootfs_dir.display(),
+            mounts = ?prop_mounts,
+            "target build.prop not found; skipped adding import lines"
+        );
     }
 
     // Step 4: Persist merge tracker under config/<target_name>/merge.json.
@@ -339,20 +354,30 @@ pub fn ensure_build_prop_imports(
     mount_names: &[String],
 ) -> (String, HashSet<String>, HashSet<String>) {
     let mut lines: Vec<String> = Vec::new();
+    let mut legacy_buf: Vec<String> = Vec::new();
     let mut inside_legacy_block = false;
     for line in target_content.lines() {
         let trimmed = line.trim();
-        if trimmed.starts_with("# >>> opreker merge:") {
+        if !inside_legacy_block && trimmed.starts_with("# >>> opreker merge:") {
             inside_legacy_block = true;
+            legacy_buf.clear();
+            legacy_buf.push(line.to_string());
             continue;
         }
         if inside_legacy_block {
             if trimmed.starts_with("# <<< opreker merge:") {
                 inside_legacy_block = false;
+                legacy_buf.clear();
+            } else {
+                legacy_buf.push(line.to_string());
             }
             continue;
         }
         lines.push(line.to_string());
+    }
+    if inside_legacy_block {
+        warn!("unclosed '# >>> opreker merge:' marker in build.prop; preserving remaining lines");
+        lines.extend(legacy_buf);
     }
 
     // Trim trailing blank lines left behind when stripping legacy blocks.
@@ -394,7 +419,20 @@ fn write_merge_tracker(
     merged: &[MergedPartitionInfo],
     strategy: PropStrategy,
 ) -> Result<()> {
-    let mut items = Vec::with_capacity(merged.len());
+    let mut by_name: BTreeMap<String, JsonValue> = BTreeMap::new();
+    if let Ok(existing_text) = fs::read_to_string(path)
+        && let Ok(JsonValue::Object(existing_root)) = JsonValue::parse(&existing_text)
+        && let Some(JsonValue::Array(existing_items)) = existing_root.get("merged")
+    {
+        for item in existing_items {
+            if let JsonValue::Object(obj) = item
+                && let Some(JsonValue::String(name)) = obj.get("name")
+            {
+                by_name.insert(name.clone(), item.clone());
+            }
+        }
+    }
+
     for m in merged {
         let mut obj = BTreeMap::new();
         obj.insert("name".into(), JsonValue::String(m.name.clone()));
@@ -425,9 +463,10 @@ fn write_merge_tracker(
             "props_overridden".into(),
             JsonValue::Number(m.props_overridden as u64),
         );
-        items.push(JsonValue::Object(obj));
+        by_name.insert(m.name.clone(), JsonValue::Object(obj));
     }
 
+    let items: Vec<JsonValue> = by_name.into_values().collect();
     let mut root = BTreeMap::new();
     root.insert("version".into(), JsonValue::Number(1));
     root.insert(
@@ -462,5 +501,53 @@ mod tests {
         assert!(added2.is_empty());
         assert_eq!(present2.len(), 2);
         assert_eq!(out1, out2);
+    }
+
+    #[test]
+    fn ensure_imports_preserves_lines_after_unclosed_legacy_marker() {
+        let base = "ro.a=1\n# >>> opreker merge: tr_product <<<\nro.b=2\nro.c=3\n";
+        let mounts = vec!["tr_region".to_string()];
+        let (out, added, _) = ensure_build_prop_imports(base, &mounts);
+        assert_eq!(added.len(), 1);
+        assert!(out.contains("ro.a=1"));
+        assert!(out.contains("ro.b=2"));
+        assert!(out.contains("ro.c=3"));
+        assert!(out.contains("import /tr_region/etc/build.prop"));
+    }
+
+    #[test]
+    fn write_merge_tracker_preserves_prior_entries() {
+        let dir = std::env::temp_dir().join(format!("opreker_merge_trk_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let trk = dir.join("merge.json");
+
+        let first = vec![MergedPartitionInfo {
+            name: "tr_product".into(),
+            image_path: PathBuf::from("tr_product.img"),
+            mount_dir: "/tr_product".into(),
+            entries_merged: 10,
+            props_imported: 1,
+            props_skipped_conflict: 0,
+            props_overridden: 0,
+        }];
+        write_merge_tracker(&trk, &first, PropStrategy::Keep).unwrap();
+
+        let second = vec![MergedPartitionInfo {
+            name: "tr_region".into(),
+            image_path: PathBuf::from("tr_region.img"),
+            mount_dir: "/tr_region".into(),
+            entries_merged: 5,
+            props_imported: 1,
+            props_skipped_conflict: 0,
+            props_overridden: 0,
+        }];
+        write_merge_tracker(&trk, &second, PropStrategy::Keep).unwrap();
+
+        let text = fs::read_to_string(&trk).unwrap();
+        assert!(text.contains("tr_product"));
+        assert!(text.contains("tr_region"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

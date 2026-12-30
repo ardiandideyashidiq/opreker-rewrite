@@ -93,10 +93,29 @@ pub fn extract_partitions(
     }
 
     let worker_count = jobs.max(1).min(partitions.len());
-    let tasks: Vec<(&LpPartition, PathBuf)> = partitions
-        .iter()
-        .map(|&p| (p, out_dir.join(format!("{}.img", p.name))))
-        .collect();
+    let mut seen_names = std::collections::HashSet::with_capacity(partitions.len());
+    let mut tasks: Vec<(&LpPartition, PathBuf)> = Vec::with_capacity(partitions.len());
+    for &p in partitions {
+        if p.name.is_empty()
+            || p.name == "."
+            || p.name == ".."
+            || p.name.contains('/')
+            || p.name.contains('\\')
+            || p.name.contains('\0')
+        {
+            return Err(Error::InvalidFormat(format!(
+                "invalid partition name for extraction: {:?}",
+                p.name
+            )));
+        }
+        if !seen_names.insert(p.name.as_str()) {
+            return Err(Error::InvalidFormat(format!(
+                "duplicate partition name in LP metadata: {:?}",
+                p.name
+            )));
+        }
+        tasks.push((p, out_dir.join(format!("{}.img", p.name))));
+    }
 
     let mp = MultiProgress::new();
     let bars: Vec<ProgressBar> = tasks
@@ -425,5 +444,43 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
         let _ = ChunkKind::DontCare;
+    }
+
+    #[test]
+    fn extract_rejects_path_traversal_and_duplicate_names() {
+        let dir = std::env::temp_dir().join(format!("opreker_trav_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let src_path = dir.join("super.raw");
+        fs::write(&src_path, b"1234").unwrap();
+        let mut src = File::open(&src_path).unwrap();
+        let map = ImageMap::parse(&mut src).unwrap();
+        let out_dir = dir.join("out");
+
+        for bad_name in ["", ".", "..", "../evil", "a/b", "a\\b", "bad\0name"] {
+            let part = LpPartition {
+                name: bad_name.into(),
+                attributes: 1,
+                group_index: 0,
+                extents: vec![],
+                size_bytes: 0,
+            };
+            assert!(
+                extract_partitions(&src_path, &map, &[&part], &out_dir, 1).is_err(),
+                "expected error for name {bad_name:?}"
+            );
+        }
+
+        let p1 = LpPartition {
+            name: "vendor_a".into(),
+            attributes: 1,
+            group_index: 0,
+            extents: vec![],
+            size_bytes: 0,
+        };
+        let p2 = p1.clone();
+        assert!(extract_partitions(&src_path, &map, &[&p1, &p2], &out_dir, 1).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

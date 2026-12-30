@@ -117,7 +117,11 @@ impl ImageMap {
 
         let mut cursor = u64::from(file_hdr_sz);
         let mut virt_offset = 0u64;
-        let mut chunks = Vec::with_capacity(total_chunks);
+        let max_chunks = file_len
+            .saturating_sub(u64::from(file_hdr_sz))
+            / u64::from(chunk_hdr_sz);
+        let prealloc = (total_chunks as u64).min(max_chunks).min(1_048_576) as usize;
+        let mut chunks = Vec::with_capacity(prealloc);
         let mut chdr = [0u8; 12];
 
         for idx in 0..total_chunks {
@@ -160,7 +164,7 @@ impl ImageMap {
                         )));
                     }
                     let mut pattern = [0u8; 4];
-                    file.read_exact(&mut pattern)?;
+                    file.read_exact_at(&mut pattern, data_offset)?;
                     if pattern == [0, 0, 0, 0] {
                         ChunkKind::DontCare
                     } else {
@@ -181,8 +185,12 @@ impl ImageMap {
                             "crc32 chunk {idx} data_len ({data_len}) != 4"
                         )));
                     }
-                    // CRC32 chunks carry no virtual output bytes.
-                    cursor = data_offset + data_len;
+                    // Verify the 4-byte CRC32 payload is present and advance with checked arithmetic.
+                    let mut crc_bytes = [0u8; 4];
+                    file.read_exact_at(&mut crc_bytes, data_offset)?;
+                    cursor = data_offset
+                        .checked_add(data_len)
+                        .ok_or_else(|| Error::InvalidFormat("sparse cursor overflow".into()))?;
                     continue;
                 }
                 other => {
@@ -410,5 +418,70 @@ mod tests {
                 },
             ]
         );
+        let _ = spans;
+    }
+
+    #[test]
+    fn parse_fill_chunk_with_extended_chunk_header() {
+        let dir = std::env::temp_dir().join(format!("opreker_sparse_fill_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fill.simg");
+
+        let mut buf = Vec::new();
+        // File header (28 bytes), chunk_hdr_sz = 16 (> 12).
+        buf.extend_from_slice(&SPARSE_MAGIC.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes()); // major
+        buf.extend_from_slice(&0u16.to_le_bytes()); // minor
+        buf.extend_from_slice(&28u16.to_le_bytes()); // file_hdr_sz
+        buf.extend_from_slice(&16u16.to_le_bytes()); // chunk_hdr_sz
+        buf.extend_from_slice(&4096u32.to_le_bytes()); // block_size
+        buf.extend_from_slice(&2u32.to_le_bytes()); // total_blocks
+        buf.extend_from_slice(&1u32.to_le_bytes()); // total_chunks
+        buf.extend_from_slice(&0u32.to_le_bytes()); // checksum
+
+        // Chunk header (16 bytes: 12 standard + 4 padding) + 4-byte fill pattern.
+        buf.extend_from_slice(&CHUNK_TYPE_FILL.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes()); // reserved
+        buf.extend_from_slice(&2u32.to_le_bytes()); // chunk_sz_blks
+        buf.extend_from_slice(&(16u32 + 4).to_le_bytes()); // total_sz
+        buf.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]); // extra header bytes (must be skipped!)
+        buf.extend_from_slice(&[0x11, 0x22, 0x33, 0x44]); // actual fill pattern
+
+        std::fs::write(&path, &buf).unwrap();
+        let mut f = File::open(&path).unwrap();
+        let map = ImageMap::parse(&mut f).unwrap();
+        assert!(map.is_sparse);
+        assert_eq!(map.virtual_size, 8192);
+        let mut out = [0u8; 4];
+        map.read_exact_at(&f, 0, &mut out).unwrap();
+        assert_eq!(out, [0x11, 0x22, 0x33, 0x44]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_huge_total_chunks_does_not_oom() {
+        let dir = std::env::temp_dir().join(format!("opreker_sparse_oom_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bad.simg");
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&SPARSE_MAGIC.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&28u16.to_le_bytes());
+        buf.extend_from_slice(&12u16.to_le_bytes());
+        buf.extend_from_slice(&4096u32.to_le_bytes());
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(&u32::MAX.to_le_bytes()); // crafted huge total_chunks
+        buf.extend_from_slice(&0u32.to_le_bytes());
+
+        std::fs::write(&path, &buf).unwrap();
+        let mut f = File::open(&path).unwrap();
+        assert!(ImageMap::parse(&mut f).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
