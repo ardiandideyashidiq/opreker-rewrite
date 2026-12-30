@@ -10,7 +10,7 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
@@ -208,7 +208,8 @@ pub fn unpack_erofs(
         match task.kind {
             "dir" => {
                 if task.path != "/" {
-                    fs::create_dir_all(rootfs_dir.join(task.path.trim_start_matches('/')))?;
+                    let dest = safe_join(rootfs_dir, task.path.trim_start_matches('/'))?;
+                    fs::create_dir_all(dest)?;
                 }
             }
             "symlink" => symlink_tasks.push(task),
@@ -218,7 +219,7 @@ pub fn unpack_erofs(
 
     // Phase 2: create symlinks sequentially.
     for task in symlink_tasks {
-        let dest = rootfs_dir.join(task.path.trim_start_matches('/'));
+        let dest = safe_join(rootfs_dir, task.path.trim_start_matches('/'))?;
         if let Some(parent) = dest.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -237,7 +238,7 @@ pub fn unpack_erofs(
     file_tasks.par_iter().try_for_each_init(
         ZScratch::new,
         |scratch, task| -> Result<()> {
-            let dest = root_ref.join(task.path.trim_start_matches('/'));
+            let dest = safe_join(root_ref, task.path.trim_start_matches('/'))?;
             extract_regular_file(file_ref, sb_ref, task.nid, &dest, scratch, task.mode)
         },
     )?;
@@ -277,7 +278,7 @@ pub fn dump_erofs_path(image_path: &Path, logical_path: &str, out_dir: &Path) ->
     };
     let norm = if norm.is_empty() { "/".to_string() } else { norm };
     let rel = norm.trim_start_matches('/');
-    let dest = out_dir.join(rel);
+    let dest = safe_join(out_dir, rel)?;
 
     let pb = spinner(&format!("dumping {norm}"));
     let file = File::open(image_path)?;
@@ -359,7 +360,7 @@ fn dump_dir_recursive(
     fs::create_dir_all(dest_dir)?;
     let (inode_off, inode) = read_inode(file, sb, nid)?;
     for (name, child_nid, _) in read_dir_entries(file, sb, inode_off, &inode)? {
-        let child_dest = dest_dir.join(&name);
+        let child_dest = safe_join(dest_dir, &name)?;
         let (_, child_inode) = read_inode(file, sb, child_nid)?;
         match child_inode.mode & S_IFMT {
             S_IFDIR => {
@@ -379,26 +380,92 @@ fn dump_dir_recursive(
     Ok(())
 }
 
+fn safe_join(base: &Path, rel: &str) -> Result<PathBuf> {
+    if rel.contains('\0') || rel.contains('\\') {
+        return Err(Error::InvalidFormat(format!(
+            "unsafe EROFS path component: {rel:?}"
+        )));
+    }
+    let rel_path = Path::new(rel);
+    let mut out = base.to_path_buf();
+    for comp in rel_path.components() {
+        match comp {
+            Component::Normal(c) => out.push(c),
+            Component::CurDir => {}
+            _ => {
+                return Err(Error::InvalidFormat(format!(
+                    "path traversal rejected in EROFS path: {rel:?}"
+                )));
+            }
+        }
+    }
+    Ok(out)
+}
+
 fn read_file_bytes(file: &File, sb: &ErofsSuperblock, nid: u64) -> Result<Vec<u8>> {
     let (off, inode) = read_inode(file, sb, nid)?;
     let blksz = u64::from(sb.block_size);
+    let file_len = file.metadata()?.len();
     match inode.layout {
         EROFS_INODE_FLAT_PLAIN => {
-            let mut buf = vec![0u8; inode.size as usize];
-            if inode.size > 0 {
-                file.read_exact_at(&mut buf, u64::from(inode.raw_blkaddr) * blksz)?;
+            let start = u64::from(inode.raw_blkaddr)
+                .checked_mul(blksz)
+                .ok_or_else(|| Error::InvalidFormat("FLAT_PLAIN offset overflow".into()))?;
+            let end = start
+                .checked_add(inode.size)
+                .ok_or_else(|| Error::InvalidFormat("FLAT_PLAIN end offset overflow".into()))?;
+            if end > file_len {
+                return Err(Error::InvalidFormat(format!(
+                    "FLAT_PLAIN extent out of bounds ({end} > {file_len})"
+                )));
+            }
+            let len = usize::try_from(inode.size)
+                .map_err(|_| Error::InvalidFormat("FLAT_PLAIN size exceeds usize".into()))?;
+            let mut buf = vec![0u8; len];
+            if len > 0 {
+                file.read_exact_at(&mut buf, start)?;
             }
             Ok(buf)
         }
         EROFS_INODE_FLAT_INLINE => {
-            let mut buf = vec![0u8; inode.size as usize];
             let tail_len = inode.size % blksz;
             let full_len = inode.size - tail_len;
+            if inode.size > file_len {
+                return Err(Error::InvalidFormat(format!(
+                    "FLAT_INLINE size out of bounds ({} > {file_len})",
+                    inode.size
+                )));
+            }
+            let len = usize::try_from(inode.size)
+                .map_err(|_| Error::InvalidFormat("FLAT_INLINE size exceeds usize".into()))?;
+            let mut buf = vec![0u8; len];
             if full_len > 0 {
-                file.read_exact_at(&mut buf[..full_len as usize], u64::from(inode.raw_blkaddr) * blksz)?;
+                let start = u64::from(inode.raw_blkaddr)
+                    .checked_mul(blksz)
+                    .ok_or_else(|| Error::InvalidFormat("FLAT_INLINE offset overflow".into()))?;
+                let end = start
+                    .checked_add(full_len)
+                    .ok_or_else(|| Error::InvalidFormat("FLAT_INLINE end overflow".into()))?;
+                if end > file_len {
+                    return Err(Error::InvalidFormat(format!(
+                        "FLAT_INLINE extent out of bounds ({end} > {file_len})"
+                    )));
+                }
+                file.read_exact_at(&mut buf[..full_len as usize], start)?;
             }
             if tail_len > 0 {
-                let tail_off = off + inode.inode_size + inode.xattr_size;
+                let tail_off = off
+                    .checked_add(inode.inode_size)
+                    .and_then(|v| v.checked_add(inode.xattr_size))
+                    .ok_or_else(|| Error::InvalidFormat("FLAT_INLINE tail offset overflow".into()))?;
+                let tail_end = tail_off
+                    .checked_add(tail_len)
+                    .ok_or_else(|| Error::InvalidFormat("FLAT_INLINE tail end overflow".into()))?;
+                if tail_end > file_len {
+                    return Err(Error::InvalidFormat(format!(
+                        "FLAT_INLINE tail out of bounds ({tail_end} > {file_len})"
+                    )));
+                }
                 file.read_exact_at(&mut buf[full_len as usize..], tail_off)?;
             }
             Ok(buf)
@@ -452,7 +519,10 @@ fn extract_regular_file(
                 rem -= want as u64;
             }
             if tail_len > 0 {
-                let tail_off = off + inode.inode_size + inode.xattr_size;
+                let tail_off = off
+                    .checked_add(inode.inode_size)
+                    .and_then(|v| v.checked_add(inode.xattr_size))
+                    .ok_or_else(|| Error::InvalidFormat("FLAT_INLINE tail offset overflow".into()))?;
                 let tlen = tail_len as usize;
                 if buf.len() < tlen {
                     buf.resize(tlen, 0);
@@ -642,6 +712,11 @@ pub(crate) fn read_superblock(file: &File) -> Result<ErofsSuperblock> {
 
     let feature_compat = u32_le(&sb, 8);
     let blkszbits = sb[12];
+    if !(12..=24).contains(&blkszbits) {
+        return Err(Error::InvalidFormat(format!(
+            "invalid EROFS blkszbits: {blkszbits} (expected 12..=24)"
+        )));
+    }
     let block_size = 1u32
         .checked_shl(u32::from(blkszbits))
         .ok_or_else(|| Error::InvalidFormat("invalid EROFS blkszbits".into()))?;
@@ -688,7 +763,15 @@ pub(crate) struct ParsedInode {
 }
 
 pub(crate) fn read_inode(file: &File, sb: &ErofsSuperblock, nid: u64) -> Result<(u64, ParsedInode)> {
-    let off = u64::from(sb.meta_blkaddr) * u64::from(sb.block_size) + nid * 32;
+    let meta_base = u64::from(sb.meta_blkaddr)
+        .checked_mul(u64::from(sb.block_size))
+        .ok_or_else(|| Error::InvalidFormat("EROFS meta_blkaddr overflow".into()))?;
+    let nid_off = nid
+        .checked_mul(32)
+        .ok_or_else(|| Error::InvalidFormat(format!("EROFS nid overflow: {nid}")))?;
+    let off = meta_base
+        .checked_add(nid_off)
+        .ok_or_else(|| Error::InvalidFormat(format!("EROFS inode offset overflow: nid={nid}")))?;
     let mut buf = [0u8; 64];
     file.read_exact_at(&mut buf[..32], off)?;
 
@@ -764,7 +847,9 @@ fn read_xattrs(
     let mut xb = vec![0u8; inode.xattr_size as usize];
     file.read_exact_at(&mut xb, inode_off + inode.inode_size)?;
     let shared_cnt = usize::from(xb[4]);
-    let shared_base = u64::from(sb.xattr_blkaddr) * u64::from(sb.block_size);
+    let shared_base = u64::from(sb.xattr_blkaddr)
+        .checked_mul(u64::from(sb.block_size))
+        .ok_or_else(|| Error::InvalidFormat("EROFS xattr_blkaddr overflow".into()))?;
 
     for i in 0..shared_cnt {
         let sid_off = 12 + i * 4;
@@ -772,9 +857,16 @@ fn read_xattrs(
             break;
         }
         let sid = u64::from(u32_le(&xb, sid_off));
+        let sh_off = sid
+            .checked_mul(4)
+            .and_then(|v| shared_base.checked_add(v))
+            .ok_or_else(|| Error::InvalidFormat("EROFS shared xattr offset overflow".into()))?;
+        let sh_data_off = sh_off
+            .checked_add(4)
+            .ok_or_else(|| Error::InvalidFormat("EROFS shared xattr data overflow".into()))?;
         let mut sh = [0u8; 4];
-        file.read_exact_at(&mut sh, shared_base + sid * 4)?;
-        let (k, v) = read_xattr_entry(file, shared_base + sid * 4 + 4, &sh)?;
+        file.read_exact_at(&mut sh, sh_off)?;
+        let (k, v) = read_xattr_entry(file, sh_data_off, &sh)?;
         store_xattr(k, v, &mut selinux, &mut extras);
     }
 
@@ -853,21 +945,67 @@ pub(crate) fn read_dir_entries(
     inode: &ParsedInode,
 ) -> Result<Vec<(String, u64, u8)>> {
     let blksz = u64::from(sb.block_size);
+    let file_len = file.metadata()?.len();
     let data = match inode.layout {
         EROFS_INODE_FLAT_PLAIN => {
-            let mut buf = vec![0u8; inode.size as usize];
-            file.read_exact_at(&mut buf, u64::from(inode.raw_blkaddr) * blksz)?;
+            let start = u64::from(inode.raw_blkaddr)
+                .checked_mul(blksz)
+                .ok_or_else(|| Error::InvalidFormat("dir FLAT_PLAIN offset overflow".into()))?;
+            let end = start
+                .checked_add(inode.size)
+                .ok_or_else(|| Error::InvalidFormat("dir FLAT_PLAIN end overflow".into()))?;
+            if end > file_len {
+                return Err(Error::InvalidFormat(format!(
+                    "dir FLAT_PLAIN extent out of bounds ({end} > {file_len})"
+                )));
+            }
+            let len = usize::try_from(inode.size)
+                .map_err(|_| Error::InvalidFormat("dir FLAT_PLAIN size exceeds usize".into()))?;
+            let mut buf = vec![0u8; len];
+            if len > 0 {
+                file.read_exact_at(&mut buf, start)?;
+            }
             buf
         }
         EROFS_INODE_FLAT_INLINE => {
-            let mut buf = vec![0u8; inode.size as usize];
+            if inode.size > file_len {
+                return Err(Error::InvalidFormat(format!(
+                    "dir FLAT_INLINE size out of bounds ({} > {file_len})",
+                    inode.size
+                )));
+            }
+            let len = usize::try_from(inode.size)
+                .map_err(|_| Error::InvalidFormat("dir FLAT_INLINE size exceeds usize".into()))?;
+            let mut buf = vec![0u8; len];
             let tail_len = inode.size % blksz;
             let full_len = inode.size - tail_len;
             if full_len > 0 {
-                file.read_exact_at(&mut buf[..full_len as usize], u64::from(inode.raw_blkaddr) * blksz)?;
+                let start = u64::from(inode.raw_blkaddr)
+                    .checked_mul(blksz)
+                    .ok_or_else(|| Error::InvalidFormat("dir FLAT_INLINE offset overflow".into()))?;
+                let end = start
+                    .checked_add(full_len)
+                    .ok_or_else(|| Error::InvalidFormat("dir FLAT_INLINE end overflow".into()))?;
+                if end > file_len {
+                    return Err(Error::InvalidFormat(format!(
+                        "dir FLAT_INLINE extent out of bounds ({end} > {file_len})"
+                    )));
+                }
+                file.read_exact_at(&mut buf[..full_len as usize], start)?;
             }
             if tail_len > 0 {
-                let tail_off = inode_off + inode.inode_size + inode.xattr_size;
+                let tail_off = inode_off
+                    .checked_add(inode.inode_size)
+                    .and_then(|v| v.checked_add(inode.xattr_size))
+                    .ok_or_else(|| Error::InvalidFormat("dir FLAT_INLINE tail offset overflow".into()))?;
+                let tail_end = tail_off
+                    .checked_add(tail_len)
+                    .ok_or_else(|| Error::InvalidFormat("dir FLAT_INLINE tail end overflow".into()))?;
+                if tail_end > file_len {
+                    return Err(Error::InvalidFormat(format!(
+                        "dir FLAT_INLINE tail out of bounds ({tail_end} > {file_len})"
+                    )));
+                }
                 file.read_exact_at(&mut buf[full_len as usize..], tail_off)?;
             }
             buf
@@ -891,8 +1029,10 @@ pub(crate) fn read_dir_entries(
             break;
         }
         let first_nameoff = usize::from(u16_le(block, 8));
-        if first_nameoff < 12 || first_nameoff > block.len() {
-            break;
+        if first_nameoff < 12 || !first_nameoff.is_multiple_of(12) || first_nameoff > block.len() {
+            return Err(Error::InvalidFormat(format!(
+                "invalid EROFS dirent nameoff={first_nameoff}"
+            )));
         }
         let count = first_nameoff / 12;
         for i in 0..count {
@@ -910,7 +1050,14 @@ pub(crate) fn read_dir_entries(
             }
             let raw_name = &block[nameoff..next_nameoff];
             let name_end = raw_name.iter().position(|&b| b == 0).unwrap_or(raw_name.len());
-            let name = String::from_utf8_lossy(&raw_name[..name_end]).into_owned();
+            let name_bytes = &raw_name[..name_end];
+            if name_bytes.contains(&b'/') || name_bytes.contains(&b'\\') {
+                return Err(Error::InvalidFormat(format!(
+                    "unsafe EROFS dirent name: {:?}",
+                    String::from_utf8_lossy(name_bytes)
+                )));
+            }
+            let name = String::from_utf8_lossy(name_bytes).into_owned();
             if name == "." || name == ".." || name.is_empty() {
                 continue;
             }
@@ -932,12 +1079,15 @@ fn walk_dir(
     tasks: &mut Vec<ExtractTask>,
 ) -> Result<()> {
     let (inode_off, inode) = read_inode(file, sb, nid)?;
-    let (selinux, xattrs) = read_xattrs(file, sb, inode_off, &inode)?;
     let kind = match inode.mode & S_IFMT {
         S_IFDIR => "dir",
         S_IFLNK => "symlink",
         _ => "file",
     };
+    if kind == "dir" && !visited.insert(nid) {
+        return Ok(());
+    }
+    let (selinux, xattrs) = read_xattrs(file, sb, inode_off, &inode)?;
 
     out.insert(
         path.to_string(),
@@ -959,7 +1109,7 @@ fn walk_dir(
         mode: inode.mode,
     });
 
-    if kind == "dir" && visited.insert(nid) {
+    if kind == "dir" {
         let children = read_dir_entries(file, sb, inode_off, &inode)?;
         for (name, child_nid, child_ft) in children {
             let child_path = if path == "/" {
@@ -1054,4 +1204,127 @@ fn u64_le(buf: &[u8], off: usize) -> u64 {
         buf[off + 6],
         buf[off + 7],
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_synthetic_file(bytes: &[u8], tag: &str) -> (PathBuf, File) {
+        let dir = std::env::temp_dir().join(format!(
+            "opreker-erofs-test-{}-{tag}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("test.img");
+        fs::write(&path, bytes).unwrap();
+        let file = File::open(&path).unwrap();
+        (dir, file)
+    }
+
+    #[test]
+    fn safe_join_rejects_traversal_and_backslashes() {
+        let base = Path::new("/tmp/rootfs");
+        assert!(safe_join(base, "system/build.prop").is_ok());
+        assert!(safe_join(base, "../../etc/passwd").is_err());
+        assert!(safe_join(base, "a/../b").is_err());
+        assert!(safe_join(base, "/abs/path").is_err());
+        assert!(safe_join(base, "a\\b").is_err());
+        assert!(safe_join(base, "a\0b").is_err());
+    }
+
+    #[test]
+    fn read_superblock_validates_blkszbits() {
+        let mut img = vec![0u8; 4096];
+        let sb = &mut img[EROFS_SUPER_OFFSET as usize..EROFS_SUPER_OFFSET as usize + 128];
+        sb[0..4].copy_from_slice(&EROFS_SUPER_MAGIC.to_le_bytes());
+
+        for bad in [0u8, 1, 9, 11, 25, 31, 255] {
+            img[EROFS_SUPER_OFFSET as usize + 12] = bad;
+            let (dir, file) = write_synthetic_file(&img, &format!("blksz-{bad}"));
+            assert!(
+                read_superblock(&file).is_err(),
+                "expected blkszbits={bad} to be rejected"
+            );
+            let _ = fs::remove_dir_all(dir);
+        }
+
+        img[EROFS_SUPER_OFFSET as usize + 12] = 12;
+        let (dir, file) = write_synthetic_file(&img, "blksz-12");
+        let parsed = read_superblock(&file).unwrap();
+        assert_eq!(parsed.block_size, 4096);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn read_inode_rejects_nid_overflow() {
+        let img = vec![0u8; 8192];
+        let (dir, file) = write_synthetic_file(&img, "nid-overflow");
+        let sb = ErofsSuperblock {
+            block_size: 4096,
+            blocks: 2,
+            inos: 1,
+            root_nid: 0,
+            meta_blkaddr: 1,
+            xattr_blkaddr: 0,
+            build_time: 0,
+            feature_compat: 0,
+            feature_incompat: 0,
+            uuid: String::new(),
+            volume_name: String::new(),
+        };
+        assert!(read_inode(&file, &sb, u64::MAX).is_err());
+        assert!(read_inode(&file, &sb, (u64::MAX / 32) + 1).is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn read_dir_entries_rejects_path_traversal_and_bad_alignment() {
+        let mut img = vec![0u8; 12_288];
+        // Build a single dir block at block 2 (offset 8192) containing "../../evil".
+        let name = b"../../evil";
+        let blk = &mut img[8192..8192 + 4096];
+        blk[0..8].copy_from_slice(&1u64.to_le_bytes());
+        blk[8..10].copy_from_slice(&12u16.to_le_bytes());
+        blk[10] = 1;
+        blk[12..12 + name.len()].copy_from_slice(name);
+        let (dir, file) = write_synthetic_file(&img, "dirent-traversal");
+        let sb = ErofsSuperblock {
+            block_size: 4096,
+            blocks: 3,
+            inos: 1,
+            root_nid: 0,
+            meta_blkaddr: 1,
+            xattr_blkaddr: 0,
+            build_time: 0,
+            feature_compat: 0,
+            feature_incompat: 0,
+            uuid: String::new(),
+            volume_name: String::new(),
+        };
+        let inode = ParsedInode {
+            ver: 0,
+            layout: EROFS_INODE_FLAT_PLAIN,
+            inode_size: 32,
+            mode: S_IFDIR | 0o755,
+            nlink: 2,
+            size: (12 + name.len()) as u64,
+            raw_blkaddr: 2,
+            uid: 0,
+            gid: 0,
+            mtime: 0,
+            xattr_icount: 0,
+            xattr_size: 0,
+        };
+        assert!(read_dir_entries(&file, &sb, 4096, &inode).is_err());
+        let _ = fs::remove_dir_all(dir);
+
+        // Unaligned nameoff (13 % 12 != 0).
+        let mut img2 = vec![0u8; 12_288];
+        img2[8192 + 8..8192 + 10].copy_from_slice(&13u16.to_le_bytes());
+        let (dir2, file2) = write_synthetic_file(&img2, "dirent-align");
+        assert!(read_dir_entries(&file2, &sb, 4096, &inode).is_err());
+        let _ = fs::remove_dir_all(dir2);
+    }
 }

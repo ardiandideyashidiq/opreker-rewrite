@@ -4,7 +4,6 @@
 //! - Superblock magic, block size, and CRC32C checksum (when `FEATURE_COMPAT_SB_CHKSUM` is set).
 //! - Reachable directory tree (bounds, sorting, cycle detection, duplicate entries).
 //! - Inode layout & `FLAT_PLAIN` / `FLAT_INLINE` / `z_erofs` extent decompression in parallel via `rayon`.
-//! - Optional Linux 4.19 compatibility warning for compressed unaligned EOF extents.
 
 use std::collections::HashSet;
 use std::fs::File;
@@ -31,7 +30,10 @@ const S_IFMT: u32 = 0o170000;
 const S_IFREG: u32 = 0o100000;
 const S_IFDIR: u32 = 0o040000;
 const S_IFLNK: u32 = 0o120000;
+const EROFS_FT_REG_FILE: u8 = 1;
 const EROFS_FT_DIR: u8 = 2;
+const EROFS_FT_SYMLINK: u8 = 7;
+const MAX_DIR_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Summary returned by [`fsck_erofs`].
 #[derive(Debug, Clone)]
@@ -234,10 +236,10 @@ fn walk_dir_check(
                 .position(|&b| b == 0)
                 .map_or(raw_name, |z| &raw_name[..z]);
             if let Some(prev) = &prev_name
-                && raw_name < prev.as_slice()
+                && raw_name <= prev.as_slice()
             {
                 return Err(Error::InvalidFormat(format!(
-                    "unsorted dirents at {logical_path}: '{}' after '{}'",
+                    "unsorted or duplicate dirents at {logical_path}: '{}' after '{}'",
                     String::from_utf8_lossy(raw_name),
                     String::from_utf8_lossy(prev)
                 )));
@@ -260,6 +262,20 @@ fn walk_dir_check(
                 let (c_off, c_inode) =
                     read_inode_checked(file, sb, file_len, child_nid, &child_path)?;
                 let ft = c_inode.mode & S_IFMT;
+                if ft == S_IFDIR {
+                    return Err(Error::InvalidFormat(format!(
+                        "dirent file_type mismatch at {child_path} (nid={child_nid}): dirent={file_type}, inode mode={:#o}",
+                        c_inode.mode
+                    )));
+                }
+                if (file_type == EROFS_FT_REG_FILE && ft != S_IFREG)
+                    || (file_type == EROFS_FT_SYMLINK && ft != S_IFLNK)
+                {
+                    return Err(Error::InvalidFormat(format!(
+                        "dirent file_type mismatch at {child_path} (nid={child_nid}): dirent={file_type}, inode mode={:#o}",
+                        c_inode.mode
+                    )));
+                }
                 items.push(CheckItem {
                     path: child_path,
                     nid: child_nid,
@@ -302,8 +318,13 @@ fn read_inode_checked(
     nid: u64,
     logical_path: &str,
 ) -> Result<(u64, ParsedInode)> {
-    let off = u64::from(sb.meta_blkaddr) * u64::from(sb.block_size) + nid * 32;
-    if off + 32 > file_len {
+    let off = u64::from(sb.meta_blkaddr)
+        .checked_mul(u64::from(sb.block_size))
+        .and_then(|base| nid.checked_mul(32).and_then(|n| base.checked_add(n)))
+        .ok_or_else(|| {
+            Error::InvalidFormat(format!("inode nid={nid} offset overflow at {logical_path}"))
+        })?;
+    if off.checked_add(32).is_none_or(|end| end > file_len) {
         return Err(Error::InvalidFormat(format!(
             "inode nid={nid} out of bounds at {logical_path}"
         )));
@@ -319,7 +340,23 @@ fn read_inode_bytes(
     inode: &ParsedInode,
     logical_path: &str,
 ) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(inode.size as usize);
+    if matches!(inode.layout, EROFS_INODE_FLAT_PLAIN | EROFS_INODE_FLAT_INLINE)
+        && inode.size > file_len
+    {
+        return Err(Error::InvalidFormat(format!(
+            "directory inode size out of bounds at {logical_path}: {} > {file_len}",
+            inode.size
+        )));
+    }
+    if inode.size > MAX_DIR_BYTES {
+        return Err(Error::InvalidFormat(format!(
+            "directory inode size exceeds limit at {logical_path}: {} > {MAX_DIR_BYTES}",
+            inode.size
+        )));
+    }
+    let cap = usize::try_from(inode.size)
+        .map_err(|_| Error::InvalidFormat(format!("directory size overflow at {logical_path}")))?;
+    let mut out = Vec::with_capacity(cap);
     let mut sink = io::Cursor::new(&mut out);
     let item = CheckItem {
         path: logical_path.to_string(),
@@ -449,4 +486,125 @@ fn copy_range(
         remaining -= take as u64;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_compact_inode(buf: &mut [u8], off: usize, mode: u16, size: u32, raw_blkaddr: u32) {
+        let i_format: u16 = 0; // compact, FLAT_PLAIN
+        buf[off..off + 2].copy_from_slice(&i_format.to_le_bytes());
+        buf[off + 4..off + 6].copy_from_slice(&mode.to_le_bytes());
+        buf[off + 6..off + 8].copy_from_slice(&2u16.to_le_bytes());
+        buf[off + 8..off + 12].copy_from_slice(&size.to_le_bytes());
+        buf[off + 16..off + 20].copy_from_slice(&raw_blkaddr.to_le_bytes());
+    }
+
+    fn make_sb(blocks: u32) -> ErofsSuperblock {
+        ErofsSuperblock {
+            block_size: 4096,
+            blocks,
+            inos: 2,
+            root_nid: 0,
+            meta_blkaddr: 1,
+            xattr_blkaddr: 0,
+            build_time: 0,
+            feature_compat: 0,
+            feature_incompat: 0,
+            uuid: String::new(),
+            volume_name: String::new(),
+        }
+    }
+
+    fn write_temp(bytes: &[u8], tag: &str) -> (std::path::PathBuf, File) {
+        let dir = std::env::temp_dir().join(format!(
+            "opreker-fsck-test-{}-{tag}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("test.img");
+        std::fs::write(&path, bytes).unwrap();
+        let file = File::open(&path).unwrap();
+        (dir, file)
+    }
+
+    #[test]
+    fn rejects_duplicate_dirents() {
+        let mut img = vec![0u8; 3 * 4096];
+        // Root dir inode at nid 0 (offset 4096), dir block at block 2 (offset 8192).
+        let names = [b"dup".as_slice(), b"dup".as_slice()];
+        let blk = &mut img[8192..8192 + 4096];
+        let mut name_cur = 2 * 12;
+        for (i, name) in names.iter().enumerate() {
+            blk[i * 12..i * 12 + 8].copy_from_slice(&1u64.to_le_bytes());
+            blk[i * 12 + 8..i * 12 + 10].copy_from_slice(&(name_cur as u16).to_le_bytes());
+            blk[i * 12 + 10] = EROFS_FT_REG_FILE;
+            blk[name_cur..name_cur + name.len()].copy_from_slice(name);
+            name_cur += name.len();
+        }
+        write_compact_inode(&mut img, 4096, (S_IFDIR | 0o755) as u16, name_cur as u32, 2);
+        write_compact_inode(&mut img, 4096 + 32, (S_IFREG | 0o644) as u16, 0, 2);
+
+        let (dir, file) = write_temp(&img, "dup-dirent");
+        let sb = make_sb(3);
+        let mut visited_dirs = HashSet::new();
+        let mut visited_nids = HashSet::new();
+        let mut items = Vec::new();
+        let mut dirs_checked = 0usize;
+        let err = walk_dir_check(
+            &file,
+            &sb,
+            img.len() as u64,
+            0,
+            "/",
+            &mut visited_dirs,
+            &mut visited_nids,
+            &mut items,
+            &mut dirs_checked,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("duplicate"),
+            "unexpected error: {err}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rejects_dirent_file_type_mismatch() {
+        let mut img = vec![0u8; 3 * 4096];
+        let blk = &mut img[8192..8192 + 4096];
+        blk[0..8].copy_from_slice(&1u64.to_le_bytes());
+        blk[8..10].copy_from_slice(&12u16.to_le_bytes());
+        blk[10] = EROFS_FT_REG_FILE; // lies: inode 1 is actually S_IFDIR
+        blk[12..15].copy_from_slice(b"sub");
+        write_compact_inode(&mut img, 4096, (S_IFDIR | 0o755) as u16, 15, 2);
+        write_compact_inode(&mut img, 4096 + 32, (S_IFDIR | 0o755) as u16, 0, 2);
+
+        let (dir, file) = write_temp(&img, "ft-mismatch");
+        let sb = make_sb(3);
+        let mut visited_dirs = HashSet::new();
+        let mut visited_nids = HashSet::new();
+        let mut items = Vec::new();
+        let mut dirs_checked = 0usize;
+        let err = walk_dir_check(
+            &file,
+            &sb,
+            img.len() as u64,
+            0,
+            "/",
+            &mut visited_dirs,
+            &mut visited_nids,
+            &mut items,
+            &mut dirs_checked,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("file_type mismatch"),
+            "unexpected error: {err}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

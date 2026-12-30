@@ -168,6 +168,7 @@ impl Lz4HcState {
 
     /// Compress `src` into `dst`, returning `Some(written_bytes)` if it fits in `dst`,
     /// or `None` if the output would exceed `dst.len()`.
+    #[cfg(test)]
     pub fn compress_into(&mut self, src: &[u8], dst: &mut [u8]) -> Option<usize> {
         let len = src.len();
         if len == 0 {
@@ -233,7 +234,7 @@ impl Lz4HcState {
 
     #[inline]
     fn insert_pos(&mut self, src: &[u8], pos: usize) {
-        if pos + MIN_MATCH <= src.len() {
+        if pos < NIL as usize && pos + MIN_MATCH <= src.len() {
             let h = hash4(src, pos);
             let prev = self.head[h];
             self.chain[pos & CHAIN_MASK] = prev;
@@ -243,7 +244,7 @@ impl Lz4HcState {
 
     #[inline]
     fn insert_up_to(&mut self, src: &[u8], indexed_up_to: &mut usize, target: usize) {
-        let limit = src.len().saturating_sub(MIN_MATCH);
+        let limit = src.len().saturating_sub(MIN_MATCH).min((NIL as usize) - 1);
         let end = target.min(limit);
         while *indexed_up_to <= end {
             let pos = *indexed_up_to;
@@ -255,6 +256,7 @@ impl Lz4HcState {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     fn find_best_match(&self, src: &[u8], pos: usize, match_limit: usize) -> (usize, usize) {
         self.find_best_match_bounded(src, pos, 0, match_limit)
@@ -364,6 +366,7 @@ fn max_literals_fitting(avail_out: usize) -> usize {
 }
 
 /// Convenience one-shot LZ4HC block compression.
+#[cfg(test)]
 pub fn compress_into(src: &[u8], dst: &mut [u8], max_attempts: usize) -> Option<usize> {
     let mut state = Lz4HcState::new(max_attempts);
     state.compress_into(src, dst)

@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use rayon::prelude::*;
@@ -58,7 +59,7 @@ struct PlannedEntry {
     inode_size: u64,
     nid: u64,
     ino: u32,
-    nlink: u16,
+    nlink: u32,
     raw_blkaddr: u32,
     layout: u16,
     z_index_bytes: Vec<u8>,
@@ -131,7 +132,7 @@ fn repack_erofs_inner(
     } else {
         added_entries += 1;
     }
-    let root_xattrs = build_xattr_ibody(&root_meta);
+    let root_xattrs = build_xattr_ibody(&root_meta)?;
     planned.push(PlannedEntry {
         logical_path: "/".into(),
         parent_path: "/".into(),
@@ -179,7 +180,7 @@ fn repack_erofs_inner(
             _ => (0, Vec::new()),
         };
 
-        let xattr_ibody = build_xattr_ibody(&resolved);
+        let xattr_ibody = build_xattr_ibody(&resolved)?;
         let idx = planned.len();
         children_by_dir
             .entry(parent_path.clone())
@@ -227,15 +228,21 @@ fn repack_erofs_inner(
         .filter_map(|(i, e)| (e.kind == "dir").then_some(i))
         .collect();
     for dir_idx in dir_indices {
-        let mut nlink = 2u16;
+        let mut nlink = 2u32;
         if let Some(children) = children_by_dir.get(&planned[dir_idx].logical_path) {
             for &cidx in children {
                 if planned[cidx].kind == "dir" {
-                    nlink = nlink.saturating_add(1);
+                    nlink = nlink
+                        .checked_add(1)
+                        .ok_or_else(|| Error::InvalidFormat("directory nlink overflow".into()))?;
                 }
             }
         }
         planned[dir_idx].nlink = nlink;
+        if nlink > u16::MAX as u32 {
+            planned[dir_idx].use_extended_inode = true;
+            planned[dir_idx].inode_size = 64;
+        }
     }
 
     // Pass 1: assign sequential NIDs inside metadata zone starting at block 1.
@@ -291,14 +298,15 @@ fn repack_erofs_inner(
         }
         dirents.sort_by(|a, b| a.0.cmp(&b.0));
 
-        let (blocks, total_size) = pack_dir_blocks(&dirents);
+        let (blocks, total_size) = pack_dir_blocks(&dirents)?;
         planned[dir_idx].dir_blocks = blocks;
         planned[dir_idx].file_size = total_size;
-        let use_ext = needs_extended_inode(
-            total_size,
-            &planned[dir_idx].meta,
-            meta.superblock.build_time,
-        );
+        let use_ext = planned[dir_idx].nlink > u16::MAX as u32
+            || needs_extended_inode(
+                total_size,
+                &planned[dir_idx].meta,
+                meta.superblock.build_time,
+            );
         if use_ext != planned[dir_idx].use_extended_inode {
             return Err(Error::InvalidFormat(format!(
                 "directory '{}' grew past compact inode limit",
@@ -431,11 +439,16 @@ fn repack_erofs_inner(
             .collect();
         let chan_cap = (opts.jobs.max(1) * 2).min(32);
         let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(usize, CompressedFileData)>>(chan_cap);
+        let cancelled = AtomicBool::new(false);
+        let cancel_ref = &cancelled;
         let mut write_result: Result<()> = Ok(());
         std::thread::scope(|s| {
             let producer = s.spawn(move || {
                 pool_ref.install(|| {
                     comp_jobs.par_iter().for_each(|(i, p)| {
+                        if cancel_ref.load(Ordering::Relaxed) {
+                            return;
+                        }
                         let res = fs::read(p).map_err(Error::Io).map(|bytes| {
                             let cdata = if bytes.len() >= 2 * 1024 * 1024 {
                                 compress_file_vle_lz4_parallel(&bytes, use_hc, hc_attempts)
@@ -446,7 +459,9 @@ fn repack_erofs_inner(
                             };
                             (*i, cdata)
                         });
-                        let _ = tx.send(res);
+                        if tx.send(res).is_err() {
+                            cancel_ref.store(true, Ordering::Relaxed);
+                        }
                     });
                 });
             });
@@ -474,6 +489,7 @@ fn repack_erofs_inner(
                     Ok(())
                 })();
                 if step.is_err() {
+                    cancel_ref.store(true, Ordering::Relaxed);
                     write_result = step;
                 }
             }
@@ -829,6 +845,10 @@ fn build_legacy_z_index(file_size: u64, extents: &[CompressedExtent], base_blkad
             ext_idx += 1;
         }
         if ext_idx < extents.len() && extents[ext_idx].la < lcn_end {
+            debug_assert!(
+                ext_idx + 1 >= extents.len() || extents[ext_idx + 1].la >= lcn_end,
+                "multiple z_erofs extents start within lcluster [{lcn_start}, {lcn_end})"
+            );
             let ext = &extents[ext_idx];
             let advise: u16 = if ext.compressed { 1 } else { 0 }; // HEAD1=1, PLAIN=0
             let clusterofs = (ext.la - lcn_start) as u16;
@@ -925,7 +945,7 @@ fn encode_inode(entry: &PlannedEntry, build_time: u64) -> Vec<u8> {
         buf[0..2].copy_from_slice(&i_format.to_le_bytes());
         buf[2..4].copy_from_slice(&xattr_icount.to_le_bytes());
         buf[4..6].copy_from_slice(&mode.to_le_bytes());
-        buf[6..8].copy_from_slice(&entry.nlink.to_le_bytes());
+        buf[6..8].copy_from_slice(&(entry.nlink as u16).to_le_bytes());
         buf[8..12].copy_from_slice(&(entry.file_size as u32).to_le_bytes());
         buf[16..20].copy_from_slice(&entry.raw_blkaddr.to_le_bytes());
         buf[20..24].copy_from_slice(&entry.ino.to_le_bytes());
@@ -950,7 +970,7 @@ fn encode_inode(entry: &PlannedEntry, build_time: u64) -> Vec<u8> {
         buf[28..32].copy_from_slice(&entry.meta.gid.to_le_bytes());
         buf[32..40].copy_from_slice(&mtime.to_le_bytes());
         buf[40..44].copy_from_slice(&0u32.to_le_bytes()); // mtime_nsec
-        buf[44..48].copy_from_slice(&u32::from(entry.nlink).to_le_bytes());
+        buf[44..48].copy_from_slice(&entry.nlink.to_le_bytes());
         out.extend_from_slice(&buf);
     }
 
@@ -965,7 +985,7 @@ fn encode_inode(entry: &PlannedEntry, build_time: u64) -> Vec<u8> {
     out
 }
 
-fn build_xattr_ibody(meta: &ResolvedEntry) -> Vec<u8> {
+fn build_xattr_ibody(meta: &ResolvedEntry) -> Result<Vec<u8>> {
     let mut entries: Vec<(u8, Vec<u8>, Vec<u8>)> = Vec::new();
     if let Some(ctx) = &meta.selinux {
         entries.push((6, b"selinux".to_vec(), ctx.as_bytes().to_vec()));
@@ -978,25 +998,39 @@ fn build_xattr_ibody(meta: &ResolvedEntry) -> Vec<u8> {
     }
 
     if entries.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
     // 12-byte erofs_xattr_ibody_header followed by 4-byte aligned entries.
     let mut body = vec![0u8; 12];
     for (idx, name, val) in entries {
-        body.push(name.len() as u8);
+        let name_len = u8::try_from(name.len()).map_err(|_| {
+            Error::InvalidFormat(format!(
+                "EROFS xattr name too long ({} > {})",
+                name.len(),
+                u8::MAX
+            ))
+        })?;
+        let val_len = u16::try_from(val.len()).map_err(|_| {
+            Error::InvalidFormat(format!(
+                "EROFS xattr value too long ({} > {})",
+                val.len(),
+                u16::MAX
+            ))
+        })?;
+        body.push(name_len);
         body.push(idx);
-        body.extend_from_slice(&(val.len() as u16).to_le_bytes());
+        body.extend_from_slice(&val_len.to_le_bytes());
         body.extend_from_slice(&name);
         body.extend_from_slice(&val);
         while !body.len().is_multiple_of(4) {
             body.push(0);
         }
     }
-    body
+    Ok(body)
 }
 
-fn pack_dir_blocks(dirents: &[(Vec<u8>, u64, u8)]) -> (Vec<[u8; BLOCK_SIZE_USIZE]>, u64) {
+fn pack_dir_blocks(dirents: &[(Vec<u8>, u64, u8)]) -> Result<(Vec<[u8; BLOCK_SIZE_USIZE]>, u64)> {
     let mut blocks = Vec::new();
     let mut i = 0usize;
 
@@ -1013,6 +1047,12 @@ fn pack_dir_blocks(dirents: &[(Vec<u8>, u64, u8)]) -> (Vec<[u8; BLOCK_SIZE_USIZE
             }
             names_len = next_names;
             end += 1;
+        }
+        if end == i {
+            return Err(Error::InvalidFormat(format!(
+                "EROFS dirent too large for single block ({} bytes)",
+                12 + dirents[i].0.len()
+            )));
         }
 
         let count = end - i;
@@ -1050,7 +1090,7 @@ fn pack_dir_blocks(dirents: &[(Vec<u8>, u64, u8)]) -> (Vec<[u8; BLOCK_SIZE_USIZE
         ((blocks.len() - 1) * BLOCK_SIZE_USIZE + last_name_start + last_name_len) as u64
     };
 
-    (blocks, total_size)
+    Ok((blocks, total_size))
 }
 
 fn needs_extended_inode(size: u64, meta: &ResolvedEntry, build_time: u64) -> bool {
@@ -1162,8 +1202,32 @@ mod tests {
             (b"..".to_vec(), 0, EROFS_FT_DIR),
             (b"etc".to_vec(), 5, EROFS_FT_DIR),
         ];
-        let (blocks, size) = pack_dir_blocks(&dirents);
+        let (blocks, size) = pack_dir_blocks(&dirents).unwrap();
         assert_eq!(blocks.len(), 1);
         assert_eq!(size, (3 * 12 + 1 + 2 + 3) as u64);
+    }
+
+    #[test]
+    fn pack_dir_blocks_rejects_oversized_dirent() {
+        let dirents = vec![(vec![b'a'; BLOCK_SIZE_USIZE], 1, EROFS_FT_REG_FILE)];
+        assert!(pack_dir_blocks(&dirents).is_err());
+    }
+
+    #[test]
+    fn build_xattr_ibody_rejects_oversized_name_or_value() {
+        let mut meta = ResolvedEntry {
+            uid: 0,
+            gid: 0,
+            mode: 0o644,
+            mtime: 0,
+            selinux: None,
+            xattrs: BTreeMap::new(),
+        };
+        meta.xattrs.insert(format!("user.{}", "x".repeat(256)), "ok".into());
+        assert!(build_xattr_ibody(&meta).is_err());
+
+        meta.xattrs.clear();
+        meta.xattrs.insert("user.big".into(), "y".repeat(u16::MAX as usize + 1));
+        assert!(build_xattr_ibody(&meta).is_err());
     }
 }

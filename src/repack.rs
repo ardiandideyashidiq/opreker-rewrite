@@ -200,12 +200,22 @@ fn nearest_tracked_parent<'a>(meta: &'a ImageMeta, logical_path: &str) -> Option
 }
 
 fn is_bin_path(logical_path: &str) -> bool {
-    logical_path.starts_with("/bin/")
-        || logical_path == "/bin"
-        || logical_path.starts_with("/xbin/")
-        || logical_path == "/xbin"
-        || logical_path.contains("/bin/")
-        || logical_path.contains("/xbin/")
+    const BIN_PREFIXES: &[&str] = &[
+        "/bin",
+        "/xbin",
+        "/system/bin",
+        "/system/xbin",
+        "/system_ext/bin",
+        "/product/bin",
+        "/vendor/bin",
+        "/odm/bin",
+    ];
+    BIN_PREFIXES.iter().any(|&prefix| {
+        logical_path == prefix
+            || logical_path
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
 }
 
 fn is_executable_path_or_elf(logical_path: &str, host_path: &Path) -> bool {

@@ -32,6 +32,8 @@ const Z_EROFS_VLE_DI_CLUSTER_TYPE_BIT: u32 = 0;
 const Z_EROFS_VLE_DI_D0_CBLKCNT: u16 = 1 << 11;
 
 const EROFS_FEATURE_INCOMPAT_ZERO_PADDING: u32 = 0x0000_0001;
+const MAX_IN_MEMORY_COMPRESSED_SIZE: u64 = 512 * 1024 * 1024;
+const MAX_PCLUSTER_DECOMP_SIZE: usize = 4 * 1024 * 1024;
 
 /// One decoded logical cluster mapping returned by `z_erofs_map_blocks`.
 #[derive(Debug, Clone, Copy)]
@@ -77,11 +79,8 @@ struct ZMapHeader {
     advise: u16,
     lcluster_bits: u32,
     lcluster_size: u64,
-    algo_head1: u8,
-    algo_head2: u8,
     compacted_4b_initial: u64,
     compacted_2b: u64,
-    compacted_4b_end: u64,
     is_legacy: bool,
     zero_padding: bool,
 }
@@ -93,7 +92,15 @@ pub(crate) fn read_compressed_file(
     inode_off: u64,
     inode: &ParsedInode,
 ) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(inode.size as usize);
+    if inode.size > MAX_IN_MEMORY_COMPRESSED_SIZE {
+        return Err(Error::InvalidFormat(format!(
+            "compressed inode size {} exceeds in-memory limit {MAX_IN_MEMORY_COMPRESSED_SIZE}",
+            inode.size
+        )));
+    }
+    let cap = usize::try_from(inode.size)
+        .map_err(|_| Error::InvalidFormat("compressed inode size exceeds usize".into()))?;
+    let mut out = Vec::with_capacity(cap);
     let mut scratch = ZScratch::new();
     extract_compressed_to_writer(file, sb, inode_off, inode, &mut out, &mut scratch)?;
     Ok(out)
@@ -130,7 +137,15 @@ pub(crate) fn extract_compressed_to_writer(
             file.read_exact_at(comp_slice, ext.pa)?;
 
             if !ext.compressed {
-                let end = (slice_start + to_write).min(comp_slice.len());
+                let end = slice_start
+                    .saturating_add(to_write)
+                    .min(comp_slice.len());
+                if slice_start >= end {
+                    return Err(Error::InvalidFormat(format!(
+                        "plain extent slice out of range at la={} (start={slice_start}, end={end}, plen={})",
+                        ext.la, ext.plen
+                    )));
+                }
                 writer.write_all(&comp_slice[slice_start..end])?;
                 pos += (end - slice_start) as u64;
                 continue;
@@ -146,7 +161,20 @@ pub(crate) fn extract_compressed_to_writer(
                 comp_slice
             };
 
-            let need_decomp = (slice_start + to_write).max(ext.llen as usize);
+            let need_decomp = (slice_start.saturating_add(to_write)).max(
+                usize::try_from(ext.llen).map_err(|_| {
+                    Error::InvalidFormat(format!(
+                        "pcluster decompressed length overflow at la={}",
+                        ext.la
+                    ))
+                })?,
+            );
+            if need_decomp > MAX_PCLUSTER_DECOMP_SIZE {
+                return Err(Error::InvalidFormat(format!(
+                    "pcluster decompressed size {need_decomp} exceeds limit {MAX_PCLUSTER_DECOMP_SIZE} at la={}",
+                    ext.la
+                )));
+            }
             if scratch.decomp_buf.len() < need_decomp {
                 scratch.decomp_buf.resize(need_decomp, 0);
             }
@@ -193,17 +221,17 @@ fn read_zmap_header(
     let zero_padding = sb.feature_incompat & EROFS_FEATURE_INCOMPAT_ZERO_PADDING != 0;
 
     if is_legacy {
+        let lcluster_size = 1u64
+            .checked_shl(blkszbits)
+            .ok_or_else(|| Error::InvalidFormat("invalid EROFS blkszbits for zmap".into()))?;
         return Ok(ZMapHeader {
             // Per mkfs.erofs Layout 1: 8B pad + 8B z_erofs_map_header before lcn 0.
             extent_base: base_hdr_off + 16,
             advise: 0,
             lcluster_bits: blkszbits,
-            lcluster_size: 1u64 << blkszbits,
-            algo_head1: 0,
-            algo_head2: 0,
+            lcluster_size,
             compacted_4b_initial: 0,
             compacted_2b: 0,
-            compacted_4b_end: 0,
             is_legacy: true,
             zero_padding,
         });
@@ -221,35 +249,33 @@ fn read_zmap_header(
         )));
     }
     let clusterbits = blkszbits + u32::from(hdr[7] & 0x07);
+    let lcluster_size = 1u64
+        .checked_shl(clusterbits)
+        .ok_or_else(|| Error::InvalidFormat(format!("invalid z_erofs clusterbits={clusterbits}")))?;
     let extent_base = base_hdr_off + 8;
-    let total_lclusters = inode.size.div_ceil(1u64 << clusterbits);
+    let total_lclusters = inode.size.div_ceil(lcluster_size);
 
-    let (compacted_4b_initial, compacted_2b, compacted_4b_end) =
-        if advise & Z_EROFS_ADVISE_COMPACTED_2B != 0 {
-            let mut c4_init = (32 - (extent_base % 32)) / 4;
-            if c4_init == 32 / 4 {
-                c4_init = 0;
-            }
-            if c4_init > total_lclusters {
-                c4_init = 0;
-            }
-            let c2b = (total_lclusters - c4_init) & !15u64;
-            let c4_end = total_lclusters - c4_init - c2b;
-            (c4_init, c2b, c4_end)
-        } else {
-            (0, 0, total_lclusters)
-        };
+    let (compacted_4b_initial, compacted_2b) = if advise & Z_EROFS_ADVISE_COMPACTED_2B != 0 {
+        let mut c4_init = (32 - (extent_base % 32)) / 4;
+        if c4_init == 32 / 4 {
+            c4_init = 0;
+        }
+        if c4_init > total_lclusters {
+            c4_init = 0;
+        }
+        let c2b = (total_lclusters - c4_init) & !15u64;
+        (c4_init, c2b)
+    } else {
+        (0, 0)
+    };
 
     Ok(ZMapHeader {
         extent_base,
         advise,
         lcluster_bits: clusterbits,
-        lcluster_size: 1u64 << clusterbits,
-        algo_head1,
-        algo_head2,
+        lcluster_size,
         compacted_4b_initial,
         compacted_2b,
-        compacted_4b_end,
         is_legacy: false,
         zero_padding,
     })
@@ -376,7 +402,6 @@ fn load_lcluster(file: &File, hdr: &ZMapHeader, lcn: u64) -> Result<(u8, u16, u3
         return Ok((ltype, clusterofs, blkaddr));
     }
 
-    let _ = (hdr.algo_head1, hdr.algo_head2, hdr.compacted_4b_end);
     if lcn < hdr.compacted_4b_initial {
         return load_compacted_4b(file, hdr.extent_base, lcn, hdr.lcluster_bits);
     }
@@ -389,24 +414,14 @@ fn load_lcluster(file: &File, hdr: &ZMapHeader, lcn: u64) -> Result<(u8, u16, u3
     load_compacted_4b(file, base, rel, hdr.lcluster_bits)
 }
 
-/// Decode one entry from a compacted 4-byte pack (`lo` = u16 at `pack_off + 2*i`, Wait: per Linux `zmap.c`,
-/// `compacted_4b` has `pack_size = 8`, holding **2** entries? No — Linux `zmap.c`:
-/// `unpack_compacted_index`: `vcn` uses `vcnt = 2` for 4B (8-byte pack: `blkaddr` at end, 2×u16 `lo`),
-/// wait actually Linux `compacted_4b` is **1** `blkaddr` u32 + `lo` in each 4B slot: `vcnt = 2` -> 8 bytes total!).
+/// Decode one entry from a compacted 4-byte pack (8 bytes covering 2 lclusters:
+/// two 16-bit `lo` entries followed by the pack's starting `u32 blkaddr`).
 fn load_compacted_4b(
     file: &File,
     base: u64,
     rel_lcn: u64,
     lcluster_bits: u32,
 ) -> Result<(u8, u16, u32)> {
-    // Each compacted 4B pack is 8 bytes covering 2 lclusters? No, per Linux fs/erofs/zmap.c:
-    // `vcnt = (1 << amortizedshift)` with `amortizedshift = 2` (4B per lcluster):
-    // pack size = 16 bytes for 4 lclusters? Actually `vcnt = 2`, 4 bytes/cluster -> 8 bytes:
-    //   [lo_0 (u16), lo_1 (u16), blkaddr_of_pack (u32)]
-    // Actually in Linux zmap.c `z_erofs_load_compact_lcluster`:
-    //   const unsigned int vcnt = (1 << lclusterbits) / ... -> No!
-    //   For 4B (`amortizedshift = 2`): `vcnt = 2` (2 lclusters in 8 bytes), `bytes = 8`.
-    //   Each entry is 2 bytes (`lo`), followed by `u32 blkaddr` (starting blkaddr of pack).
     let pack_idx = rel_lcn / 2;
     let in_pack = (rel_lcn % 2) as usize;
     let mut pack = [0u8; 8];
@@ -438,6 +453,11 @@ fn decode_compact_entry(
     start_blkaddr: u32,
     lcluster_bits: u32,
 ) -> Result<(u8, u16, u32)> {
+    if lcluster_bits >= encodebits as u32 || lcluster_bits >= 16 {
+        return Err(Error::InvalidFormat(format!(
+            "invalid compact z_erofs lcluster_bits={lcluster_bits} for encodebits={encodebits}"
+        )));
+    }
     // Extract `in_pack`-th `encodebits`-wide little-endian value from `bits_buf`.
     let read_val = |idx: usize| -> u16 {
         let bit_pos = idx * encodebits;
